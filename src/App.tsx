@@ -21,6 +21,7 @@ import {
   LayoutDashboard,
   TableProperties,
   CalendarCheck,
+  ClipboardList,
 } from 'lucide-react';
 import { INITIAL_RECORDS } from './data/initialData';
 import { ProcessRecord, SheetSyncConfig } from './types/sheets';
@@ -48,6 +49,7 @@ import { SubdireccionSummarySection } from './components/SubdireccionSummarySect
 import { DynamicCatalogSection } from './components/DynamicCatalogSection';
 import { UniqueActivitiesStatusSheet } from './components/UniqueActivitiesStatusSheet';
 import { WorkPlanSimulationSheet } from './components/WorkPlanSimulationSheet';
+import { PlanTrabajo2027Sheet } from './components/PlanTrabajo2027Sheet';
 
 const DEFAULT_GERENCIA_SHEETS = [
   'Activo Fijo',
@@ -101,24 +103,26 @@ export default function App() {
     }
   });
 
-  const [activeSheet, setActiveSheet] = useState<'hoja1' | 'hoja2' | 'hoja3'>(() => {
+  const [activeSheet, setActiveSheet] = useState<'hoja1' | 'hoja2' | 'hoja3' | 'hoja4'>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
       const tab = params.get('tab');
       if (tab === 'hoja1') return 'hoja1';
       if (tab === 'hoja2') return 'hoja2';
       if (tab === 'hoja3') return 'hoja3';
+      if (tab === 'hoja4') return 'hoja4';
       const hash = window.location.hash.toLowerCase();
       if (hash.includes('hoja1')) return 'hoja1';
       if (hash.includes('hoja2')) return 'hoja2';
       if (hash.includes('hoja3')) return 'hoja3';
+      if (hash.includes('hoja4')) return 'hoja4';
     } catch {
       // ignore
     }
     return 'hoja3';
   });
 
-  const handleNavigateSheet = (sheet: 'hoja1' | 'hoja2' | 'hoja3') => {
+  const handleNavigateSheet = (sheet: 'hoja1' | 'hoja2' | 'hoja3' | 'hoja4') => {
     setActiveSheet(sheet);
     try {
       const url = new URL(window.location.href);
@@ -476,7 +480,19 @@ export default function App() {
             }`}
           >
             <CalendarCheck className="w-3.5 h-3.5" />
-            <span>Hoja 3: Plan de Trabajo</span>
+            <span>Hoja 3: Proyección</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleNavigateSheet('hoja4')}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors font-semibold cursor-pointer ${
+              activeSheet === 'hoja4'
+                ? 'bg-blue-600 text-white shadow-xs'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            <span>Hoja 4: Plan de trabajo 2027</span>
           </button>
         </nav>
 
@@ -590,7 +606,20 @@ export default function App() {
               }`}
             >
               <CalendarCheck className="w-4 h-4" />
-              <span>Hoja 3: Plan de Trabajo y Simulación</span>
+              <span>Hoja 3: Proyección</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleNavigateSheet('hoja4')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-bold transition-all cursor-pointer ${
+                activeSheet === 'hoja4'
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+              }`}
+            >
+              <ClipboardList className="w-4 h-4" />
+              <span>Hoja 4: Plan de trabajo 2027</span>
             </button>
           </div>
 
@@ -601,7 +630,9 @@ export default function App() {
                 ? 'Hoja 1 · Inventario Consolidado'
                 : activeSheet === 'hoja2'
                 ? 'Hoja 2 · Auditoría y Estatus'
-                : 'Hoja 3 · Plan de Trabajo y Simulación'}
+                : activeSheet === 'hoja3'
+                ? 'Hoja 3 · Proyección'
+                : 'Hoja 4 · Plan de trabajo 2027'}
             </span>
           </div>
         </div>
@@ -961,6 +992,8 @@ export default function App() {
         allGerencias={fullGerenciaNames}
       />
     )}
+
+    {activeSheet === 'hoja4' && <PlanTrabajo2027Sheet />}
   </main>
 
       {/* Quiet Corporate Footer */}

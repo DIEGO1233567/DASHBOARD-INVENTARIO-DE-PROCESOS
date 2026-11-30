@@ -1265,7 +1265,7 @@ export function WorkPlanSimulationSheet({ records, allGerencias }: WorkPlanSimul
               <span>Simulador Interactivo de Capacidad y Plan de Trabajo</span>
             </div>
             <h2 className="text-2xl md:text-3xl font-extrabold tracking-tight text-slate-900">
-              Hoja 3: Distribución del Plan de Automatización
+              Hoja 3: Proyección — Distribución del Plan de Automatización
             </h2>
             <p className="text-slate-600 text-xs md:text-sm leading-relaxed">
               Distribución estratégica y concurrente para el{' '}
