@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import { ActivityItem } from '../types/dashboard';
+import { Plan2027EfRecord } from '../types/sheets';
 import { normalizeNumber, normalizePercent } from '../utils/kpiCalculator';
 
 export const GOOGLE_CLIENT_ID = '1761125251-hfov1jf6jnd61gnoftm9hkd3ajue1ti2.apps.googleusercontent.com';
@@ -25,6 +26,7 @@ export interface SyncResult {
   sheetNames: string[];
   totalRows: number;
   source: 'drive_xlsx' | 'sheets_api' | 'file_import';
+  plan2027EfRecords?: Plan2027EfRecord[];
 }
 
 export class GoogleApiDisabledError extends Error {
@@ -115,14 +117,33 @@ export function extractSpreadsheetId(input: string): string {
 }
 
 /**
- * Check if a sheet should be ignored.
+ * Checks whether a sheet title corresponds to "PLAN DE TRABAJO 2027 EF".
+ */
+export function isPlan2027EfSheetName(title: string): boolean {
+  if (!title) return false;
+  const norm = title
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+  return (
+    norm === 'PLAN DE TRABAJO 2027 EF' ||
+    (norm.includes('PLAN DE TRABAJO 2027') && norm.includes('EF'))
+  );
+}
+
+/**
+ * Check if a sheet should be ignored for Hoja 1/2/3 general aggregation.
  * Explicit rule:
  * - DO NOT consider hidden sheets
  * - DO NOT consider the sheet named KPIS (or KPI summary)
+ * - DO NOT consider PLAN DE TRABAJO 2027 EF (handled exclusively in Hoja 5)
  * - DO NOT ignore operational areas like "KPI y Reportes"
  */
 export function shouldIgnoreSheet(title: string): boolean {
   if (!title) return true;
+  if (isPlan2027EfSheetName(title)) return true;
   const t = title.trim().toUpperCase();
   if (
     t === 'KPIS' ||
@@ -391,9 +412,215 @@ export function parseCsvText(csvText: string): string[][] {
 }
 
 /**
+ * Parses rows from the "PLAN DE TRABAJO 2027 EF" sheet preserving exact columns:
+ * RESPONSABLE DALI | GERENCIA | ÁREA / SUBÁREA | TIPO DE PROCESO | PROCESO MACRO |
+ * ACTIVIDAD / PROCESO | FRECUENCIA | PUESTO | REPONSABLE FUNCIONAL |
+ * ¿DIGITALIZADO? | ¿ES AUTOMATIZABLE? | HERRAMIENTA | % AUTOMATIZADO |
+ * Horas Mensuales Actividad (Total) | Horas Mensuales Automatizadas (Total) | Horas manuales (Total)
+ */
+export function parsePlan2027EfRows(rows: any[][]): Plan2027EfRecord[] {
+  if (!rows || rows.length < 2) return [];
+
+  let headerRowIndex = 0;
+  let maxScore = 0;
+
+  for (let r = 0; r < Math.min(rows.length, 20); r++) {
+    const row = rows[r];
+    if (!row || !Array.isArray(row)) continue;
+    const rowJoined = row.map((c) => cleanString(String(c || ''))).join(' | ');
+
+    let score = 0;
+    if (rowJoined.includes('RESPONSABLE DALI') || rowJoined.includes('DALI')) score += 4;
+    if (rowJoined.includes('GERENCIA')) score += 4;
+    if (rowJoined.includes('AREA') || rowJoined.includes('SUBAREA')) score += 3;
+    if (rowJoined.includes('PROCESO MACRO') || rowJoined.includes('MACRO')) score += 3;
+    if (rowJoined.includes('ACTIVIDAD')) score += 4;
+    if (rowJoined.includes('HORAS')) score += 4;
+    if (rowJoined.includes('PUESTO')) score += 2;
+    if (rowJoined.includes('FUNCIONAL')) score += 2;
+    if (rowJoined.includes('DIGITALIZADO')) score += 2;
+    if (rowJoined.includes('AUTOMATIZABLE')) score += 2;
+
+    if (score > maxScore) {
+      maxScore = score;
+      headerRowIndex = r;
+    }
+  }
+
+  const headerRow = rows[headerRowIndex] || [];
+  const headers = headerRow.map((h: any) => String(h || '').trim());
+
+  const idxRespDali = findColIndex(
+    headers,
+    ['RESPONSABLE DALI', 'REPONSABLE DALI', 'LIDER DALI', 'ENCARGADO DALI'],
+    ['DALI']
+  );
+  const idxGerencia = findColIndex(
+    headers,
+    ['GERENCIA', 'DIRECCION', 'UNIDAD'],
+    ['GERENCIA']
+  );
+  const idxArea = findColIndex(
+    headers,
+    ['AREA / SUBAREA', 'AREA/SUBAREA', 'AREA / SUB AREA', 'AREA/SUB AREA', 'AREA', 'SUBAREA'],
+    ['SUBAREA', 'SUB AREA', 'AREA /']
+  );
+  const idxTipo = findColIndex(
+    headers,
+    ['TIPO DE PROCESO', 'TIPO PROCESO', 'TIPO'],
+    ['TIPO DE PROCESO', 'TIPO PROCESO']
+  );
+  const idxMacro = findColIndex(
+    headers,
+    ['PROCESO MACRO', 'MACROPROCESO', 'MACRO'],
+    ['PROCESO MACRO', 'MACRO']
+  );
+  const idxAct = findColIndex(
+    headers,
+    ['ACTIVIDAD / PROCESO', 'ACTIVIDAD/PROCESO', 'ACTIVIDAD', 'PROCESO'],
+    ['ACTIVIDAD / PROCESO', 'ACTIVIDAD']
+  );
+  const idxFrec = findColIndex(
+    headers,
+    ['FRECUENCIA', 'PERIODICIDAD'],
+    ['FRECUENCIA', 'PERIODICIDAD']
+  );
+  const idxPuesto = findColIndex(
+    headers,
+    ['PUESTO', 'ROL', 'CARGO'],
+    ['PUESTO', 'ROL']
+  );
+  const idxRespFunc = findColIndex(
+    headers,
+    ['REPONSABLE FUNCIONAL', 'RESPONSABLE FUNCIONAL'],
+    ['FUNCIONAL']
+  );
+  const idxDigit = findColIndex(
+    headers,
+    ['¿DIGITALIZADO?', 'DIGITALIZADO', 'DIGITAL'],
+    ['DIGITALIZAD']
+  );
+  const idxAuto = findColIndex(
+    headers,
+    ['¿ES AUTOMATIZABLE?', 'ES AUTOMATIZABLE', 'AUTOMATIZABLE'],
+    ['AUTOMATIZABLE']
+  );
+  const idxTool = findColIndex(
+    headers,
+    ['HERRAMIENTA', 'SISTEMA', 'SOFTWARE'],
+    ['HERRAMIENTA']
+  );
+  const idxPctAuto = findColIndex(
+    headers,
+    ['% AUTOMATIZADO', '% AUTOMATIZACION', 'PORCENTAJE AUTOMATIZADO'],
+    ['% AUTO', '% AUTOMATIZAD']
+  );
+  const idxHrsAct = findColIndex(
+    headers,
+    ['HORAS MENSUALES ACTIVIDAD (TOTAL)', 'HORAS MENSUALES ACTIVIDAD(TOTAL)', 'HORAS MENSUALES ACTIVIDAD'],
+    ['HORAS MENSUALES ACTIVIDAD']
+  );
+  const idxHrsAuto = findColIndex(
+    headers,
+    ['HORAS MENSUALES AUTOMATIZADAS (TOTAL)', 'HORAS MENSUALES AUTOMATIZADA (TOTAL)', 'HORAS MENSUALES AUTOMATIZADAS'],
+    ['HORAS MENSUALES AUTOMATIZAD']
+  );
+  const idxHrsMan = findColIndex(
+    headers,
+    ['HORAS MANUALES (TOTAL)', 'HORAS MANUAL (TOTAL)', 'HORAS MANUALES'],
+    ['HORAS MANUAL']
+  );
+
+  const records: Plan2027EfRecord[] = [];
+
+  for (let i = headerRowIndex + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || row.length === 0 || !row.some((c) => c !== undefined && String(c).trim() !== '')) {
+      continue;
+    }
+
+    const getVal = (idx: number, fallback = '') => {
+      if (idx >= 0 && row[idx] !== undefined && row[idx] !== null) {
+        const val = String(row[idx]).trim();
+        return val.length > 0 ? val : fallback;
+      }
+      return fallback;
+    };
+
+    const actName = getVal(idxAct);
+    const gerenciaVal = getVal(idxGerencia);
+    const macroVal = getVal(idxMacro);
+
+    // Skip summary / total rows
+    const upperAct = cleanString(actName);
+    const upperGer = cleanString(gerenciaVal);
+    if (
+      upperAct === 'TOTAL' ||
+      upperAct === 'TOTAL GENERAL' ||
+      upperGer === 'TOTAL' ||
+      upperGer === 'TOTAL GENERAL'
+    ) {
+      continue;
+    }
+    if (!actName && !gerenciaVal && !macroVal) {
+      continue;
+    }
+
+    const digitRaw = cleanString(getVal(idxDigit, 'NO'));
+    const digitVal = digitRaw === 'SI' || digitRaw.startsWith('S') || digitRaw === '1' || digitRaw === 'TRUE' ? 'Sí' : 'No';
+
+    const autoRaw = cleanString(getVal(idxAuto, 'NO'));
+    const autoVal = autoRaw === 'SI' || autoRaw.startsWith('S') || autoRaw === '1' || autoRaw === 'TRUE' ? 'Sí' : 'No';
+
+    const hrsAct = normalizeNumber(getVal(idxHrsAct, '0'));
+    const hrsAuto = normalizeNumber(getVal(idxHrsAuto, '0'));
+    const hrsMan = normalizeNumber(getVal(idxHrsMan, '0'));
+    const pctAuto = normalizePercent(getVal(idxPctAuto, '0'));
+
+    records.push({
+      id: `ef2027-${i}`,
+      responsableDali: getVal(idxRespDali, 'Sin asignar').replace(/\s+/g, ' ').trim(),
+      gerencia: gerenciaVal || 'Sin Gerencia',
+      areaSubArea: getVal(idxArea, gerenciaVal || 'General'),
+      tipoProceso: getVal(idxTipo, 'OPERATIVO'),
+      procesoMacro: macroVal || 'General',
+      actividadProceso: actName || macroVal || `Proceso ${i}`,
+      frecuencia: getVal(idxFrec, 'Mensual'),
+      puesto: getVal(idxPuesto, 'Especialista'),
+      responsableFuncional: getVal(idxRespFunc, 'Sin Asignar').replace(/\s+/g, ' ').trim(),
+      digitalizado: digitVal,
+      esAutomatizable: autoVal,
+      herramienta: getVal(idxTool, 'N/A'),
+      porcentajeAutomatizado: pctAuto,
+      horasMensualesActividadTotal: hrsAct,
+      horasMensualesAutomatizadasTotal: hrsAuto,
+      horasManualesTotal: hrsMan,
+    });
+  }
+
+  return records;
+}
+
+/**
+ * Parses an ArrayBuffer of an uploaded Excel file specifically for "PLAN DE TRABAJO 2027 EF".
+ */
+export function parsePlan2027EfExcelBuffer(buffer: ArrayBuffer): Plan2027EfRecord[] {
+  const workbook = XLSX.read(buffer, { type: 'array', cellNF: true, cellText: true });
+  const targetSheetName =
+    workbook.SheetNames.find((name) => isPlan2027EfSheetName(name)) || workbook.SheetNames[0];
+  if (!targetSheetName || !workbook.Sheets[targetSheetName]) return [];
+  const rows = XLSX.utils.sheet_to_json(workbook.Sheets[targetSheetName], {
+    header: 1,
+    raw: false,
+    defval: '',
+  }) as any[][];
+  return parsePlan2027EfRows(rows);
+}
+
+/**
  * Exports and parses Google Spreadsheet via Google Drive API XLSX endpoint.
  * This exports the ENTIRE workbook including ALL sheets (gerencias) in a single call,
- * ignores hidden sheets, and ignores the KPIS summary sheet.
+ * ignores hidden sheets, ignores KPIS summary sheet, and extracts PLAN DE TRABAJO 2027 EF separately.
  */
 export async function tryDriveApiExportXlsx(accessToken: string, fileId: string): Promise<SyncResult | null> {
   try {
@@ -415,8 +642,19 @@ export async function tryDriveApiExportXlsx(accessToken: string, fileId: string)
 
     const allActivities: ActivityItem[] = [];
     const sheetNames: string[] = [];
+    let plan2027EfRecords: Plan2027EfRecord[] = [];
 
     for (const sheetName of workbook.SheetNames) {
+      // Extract PLAN DE TRABAJO 2027 EF separately without adding to Hoja 1/2/3 activities
+      if (isPlan2027EfSheetName(sheetName)) {
+        const efSheet = workbook.Sheets[sheetName];
+        if (efSheet) {
+          const efRows = XLSX.utils.sheet_to_json(efSheet, { header: 1, raw: false, defval: '' }) as any[][];
+          plan2027EfRecords = parsePlan2027EfRows(efRows);
+        }
+        continue;
+      }
+
       // Rule 1: Ignore hidden sheets
       const meta = sheetMetaList.find((s: any) => s.name === sheetName);
       if (meta && (meta.Hidden === 1 || meta.Hidden === 2)) {
@@ -446,6 +684,7 @@ export async function tryDriveApiExportXlsx(accessToken: string, fileId: string)
         sheetNames,
         totalRows: allActivities.length,
         source: 'drive_xlsx',
+        plan2027EfRecords,
       };
     }
   } catch (e) {
@@ -537,10 +776,14 @@ export async function fetchSpreadsheetData(
   const sheets = validSheets.length > 0 ? validSheets : rawSheets.filter((s) => !s.hidden);
   const sheetNames = sheets.map((s) => normalizeGerenciaName(s.title));
   const allActivities: ActivityItem[] = [];
+  let plan2027EfRecords: Plan2027EfRecord[] = [];
+
+  // Check if "PLAN DE TRABAJO 2027 EF" exists in workbook metadata
+  const efSheetMeta = rawSheets.find((s) => isPlan2027EfSheetName(s.title));
 
   // Fetch each visible non-KPI sheet in parallel using properly quoted range notation
-  await Promise.all(
-    sheets.map(async (sheet) => {
+  await Promise.all([
+    ...sheets.map(async (sheet) => {
       try {
         const safeSheetName = `'${sheet.title.replace(/'/g, "''")}'`;
         const encodedRange = encodeURIComponent(safeSheetName);
@@ -564,8 +807,28 @@ export async function fetchSpreadsheetData(
       } catch (err) {
         console.error(`Error parsing sheet ${sheet.title}:`, err);
       }
-    })
-  );
+    }),
+    (async () => {
+      if (!efSheetMeta) return;
+      try {
+        const safeSheetName = `'${efSheetMeta.title.replace(/'/g, "''")}'`;
+        const encodedRange = encodeURIComponent(safeSheetName);
+        const valRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}/values/${encodedRange}`,
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+          }
+        );
+        if (valRes.ok) {
+          const valData = await valRes.json();
+          const rows: any[][] = valData.values || [];
+          plan2027EfRecords = parsePlan2027EfRows(rows);
+        }
+      } catch (err) {
+        console.error('Error parsing PLAN DE TRABAJO 2027 EF sheet:', err);
+      }
+    })(),
+  ]);
 
   if (allActivities.length === 0) {
     throw new Error('No se encontraron actividades válidas en las hojas procesadas del archivo.');
@@ -576,5 +839,70 @@ export async function fetchSpreadsheetData(
     sheetNames,
     totalRows: allActivities.length,
     source: 'sheets_api',
+    plan2027EfRecords,
   };
+}
+
+/**
+ * Fetches exclusively the "PLAN DE TRABAJO 2027 EF" sheet from Google Sheets / Drive.
+ */
+export async function fetchPlan2027EfData(
+  accessToken: string,
+  spreadsheetId: string = DEFAULT_SPREADSHEET_ID
+): Promise<Plan2027EfRecord[]> {
+  const cleanId = extractSpreadsheetId(spreadsheetId);
+
+  // Try Sheets API v4 metadata + direct sheet read first (fastest for a single sheet)
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}?fields=sheets.properties`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  if (metaRes.ok) {
+    const metaData = await metaRes.json();
+    const rawSheets: SheetMetadata[] = (metaData.sheets || []).map((s: any) => ({
+      sheetId: s.properties?.sheetId,
+      title: s.properties?.title || '',
+      hidden: Boolean(s.properties?.hidden),
+    }));
+
+    const efSheet = rawSheets.find((s) => isPlan2027EfSheetName(s.title));
+    if (efSheet) {
+      const safeSheetName = `'${efSheet.title.replace(/'/g, "''")}'`;
+      const encodedRange = encodeURIComponent(safeSheetName);
+      const valRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}/values/${encodedRange}`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+      if (valRes.ok) {
+        const valData = await valRes.json();
+        const rows: any[][] = valData.values || [];
+        return parsePlan2027EfRows(rows);
+      }
+    }
+  } else {
+    const errorBody = await metaRes.text();
+    if (metaRes.status === 403 && (errorBody.includes('SERVICE_DISABLED') || errorBody.includes('sheets.googleapis.com'))) {
+      // Fallback to Drive API XLSX export if Sheets API is disabled
+      const driveResult = await tryDriveApiExportXlsx(accessToken, cleanId);
+      if (driveResult?.plan2027EfRecords) {
+        return driveResult.plan2027EfRecords;
+      }
+      throw new GoogleApiDisabledError('Google Sheets API', SHEETS_API_ENABLE_URL, GOOGLE_PROJECT_ID);
+    }
+  }
+
+  // Fallback to Drive XLSX export
+  const driveResult = await tryDriveApiExportXlsx(accessToken, cleanId);
+  if (driveResult?.plan2027EfRecords && driveResult.plan2027EfRecords.length > 0) {
+    return driveResult.plan2027EfRecords;
+  }
+
+  throw new Error(
+    'No se encontró la pestaña "PLAN DE TRABAJO 2027 EF" o no contiene filas válidas en el Google Sheet.'
+  );
 }

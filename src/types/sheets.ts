@@ -94,3 +94,24 @@ export interface SubdireccionSummaryItem {
   horasPotencialAutomatizable: number;
   pctAutomatizado: number;
 }
+
+export interface Plan2027EfRecord {
+  id: string;
+  responsableDali: string;
+  gerencia: string;
+  areaSubArea: string;
+  tipoProceso: string;
+  procesoMacro: string;
+  actividadProceso: string;
+  frecuencia: string;
+  puesto: string;
+  responsableFuncional: string;
+  digitalizado: 'Sí' | 'No' | string;
+  esAutomatizable: 'Sí' | 'No' | string;
+  herramienta: string;
+  porcentajeAutomatizado: number;
+  horasMensualesActividadTotal: number;
+  horasMensualesAutomatizadasTotal: number;
+  horasManualesTotal: number;
+}
+
