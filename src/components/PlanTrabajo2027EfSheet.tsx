@@ -4,6 +4,8 @@ import {
   AlertCircle,
   Building2,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   FileSpreadsheet,
   Filter,
@@ -579,6 +581,17 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
   const [selectedGerencia, setSelectedGerencia] = useState<string>('ALL');
   const [selectedMonth, setSelectedMonth] = useState<number | 'ALL'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [expandedTeams, setExpandedTeams] = useState<Record<string, boolean>>({});
+  const [expandedGerencias, setExpandedGerencias] = useState<Record<string, boolean>>({});
+
+  const toggleTeamExpand = (teamId: TeamId) => {
+    setExpandedTeams((prev) => ({ ...prev, [teamId]: !prev[teamId] }));
+  };
+
+  const toggleGerenciaExpand = (teamId: TeamId, gerencia: string) => {
+    const key = `${teamId}:::${gerencia}`;
+    setExpandedGerencias((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   const [isSyncingEf, setIsSyncingEf] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -746,13 +759,14 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
     });
   }, [assignedItems, selectedTeam, selectedMemberId, selectedGerencia, selectedMonth, searchQuery]);
 
-  // Summary by Team (respects Persona Encargada filter if chosen, or shows full team comparison)
+  // Summary by Team (respects Persona Encargada, Gerencia, and Month filters)
   const teamSummaries = useMemo(() => {
     return TEAMS.map((team) => {
       const teamItems = assignedItems.filter((i) => {
         if (i.teamId !== team.id) return false;
         if (selectedMemberId !== 'ALL' && i.memberId !== selectedMemberId) return false;
         if (selectedGerencia !== 'ALL' && i.gerencia !== selectedGerencia) return false;
+        if (selectedMonth !== 'ALL' && i.deliveryMonth !== selectedMonth) return false;
         return true;
       });
       const teamMembers = TEAM_MEMBERS.filter((m) => m.teamId === team.id);
@@ -767,6 +781,36 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         a.localeCompare(b, 'es')
       );
 
+      // Breakdown by Gerencia for drill-down when clicking a team row
+      const gerenciaMap = new Map<string, AssignedProcessItem[]>();
+      teamItems.forEach((it) => {
+        const key = it.gerencia || 'Sin Gerencia';
+        const list = gerenciaMap.get(key) || [];
+        list.push(it);
+        gerenciaMap.set(key, list);
+      });
+
+      const gerenciaBreakdown = Array.from(gerenciaMap.entries())
+        .sort(([a], [b]) => a.localeCompare(b, 'es'))
+        .map(([gerencia, items]) => {
+          const sortedItems = items.slice().sort((a, b) => {
+            if (a.deliveryMonth !== b.deliveryMonth) return a.deliveryMonth - b.deliveryMonth;
+            return b.effortHours - a.effortHours;
+          });
+          return {
+            gerencia,
+            items: sortedItems,
+            procesosCount: sortedItems.length,
+            activeMembersCount: new Set(sortedItems.map((i) => i.memberId)).size,
+            horasActividad: sortedItems.reduce((acc, r) => acc + r.horasMensualesActividadTotal, 0),
+            horasAutomatizadas: sortedItems.reduce(
+              (acc, r) => acc + r.horasMensualesAutomatizadasTotal,
+              0
+            ),
+            horasManuales: sortedItems.reduce((acc, r) => acc + r.horasManualesTotal, 0),
+          };
+        });
+
       return {
         ...team,
         totalMembers: teamMembers.length,
@@ -777,9 +821,10 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         horasManuales,
         fteManual: horasManuales / 152,
         gerenciasSet,
+        gerenciaBreakdown,
       };
     });
-  }, [assignedItems, selectedMemberId, selectedGerencia]);
+  }, [assignedItems, selectedMemberId, selectedGerencia, selectedMonth]);
 
   // Summary by Persona Encargada
   const memberSummaries = useMemo(() => {
@@ -1026,7 +1071,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         'Equipo Líder',
         'Persona Encargada',
         'Rol',
-        'RESPONSABLE DALI',
         'GERENCIA',
         'ÁREA / SUBÁREA',
         'TIPO DE PROCESO',
@@ -1044,7 +1088,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         'Horas manuales (Total)',
       ];
       wsDet.columns = detHeaders.map((_, idx) => ({
-        width: idx === 9 || idx === 8 ? 36 : idx <= 2 ? 26 : 18,
+        width: idx === 8 || idx === 7 ? 36 : idx <= 2 ? 26 : 18,
       }));
       detHeaders.forEach((h, idx) => {
         const cell = wsDet.getCell(1, idx + 1);
@@ -1061,7 +1105,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
           it.teamLeader,
           it.memberName,
           it.memberRole,
-          it.responsableDali,
           it.gerencia,
           it.areaSubArea,
           it.tipoProceso,
@@ -1493,7 +1536,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                     Resumen por Equipo de Actividades y Horas
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Consolidado de procesos y carga horaria por líder de equipo y filtro por persona encargada
+                    Haz clic sobre un equipo para desplegar sus gerencias, y selecciona una gerencia para desglosar sus actividades
                   </p>
                 </div>
               </div>
@@ -1520,42 +1563,183 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {teamSummaries.map((team) => {
-                    const isTeamActive = selectedTeam === team.id;
+                    const isExpanded = Boolean(expandedTeams[team.id]);
                     return (
-                      <tr
-                        key={team.id}
-                        onClick={() =>
-                          setSelectedTeam((prev) => (prev === team.id ? 'ALL' : team.id))
-                        }
-                        className={`cursor-pointer transition-colors ${
-                          isTeamActive ? 'bg-blue-50/70' : 'hover:bg-slate-50'
-                        }`}
-                      >
-                        <td className="py-3.5 px-4 font-bold text-slate-900 whitespace-nowrap">
-                          <div className="flex items-center gap-2">
-                            <span className={`w-2 h-2 rounded-full ${team.accentDotClass}`} />
-                            <span>{team.leader}</span>
-                          </div>
-                        </td>
-                        <td className="py-3.5 px-4 text-slate-600 max-w-md">
-                          <div className="font-medium text-slate-700">{team.gerenciasLabel}</div>
-                        </td>
-                        <td className="py-3.5 px-4 text-center font-mono tabular-nums font-semibold text-slate-700">
-                          {team.activeMembersCount} / {team.totalMembers}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
-                          {formatThousands(team.procesosCount)}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-800">
-                          {formatHours(team.horasActividad)} h
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono tabular-nums text-blue-700 font-semibold">
-                          {formatHours(team.horasAutomatizadas)} h
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-amber-800">
-                          {formatHours(team.horasManuales)} h
-                        </td>
-                      </tr>
+                      <React.Fragment key={team.id}>
+                        <tr
+                          onClick={() => toggleTeamExpand(team.id)}
+                          className={`cursor-pointer transition-colors ${
+                            isExpanded ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <td className="py-3.5 px-4 font-bold text-slate-900 whitespace-nowrap">
+                            <div className="flex items-center gap-2">
+                              {isExpanded ? (
+                                <ChevronDown className="w-4 h-4 text-blue-600 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                              )}
+                              <span className={`w-2 h-2 rounded-full ${team.accentDotClass}`} />
+                              <span>{team.leader}</span>
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 text-slate-600 max-w-md">
+                            <div className="font-medium text-slate-700">{team.gerenciasLabel}</div>
+                          </td>
+                          <td className="py-3.5 px-4 text-center font-mono tabular-nums font-semibold text-slate-700">
+                            {team.activeMembersCount} / {team.totalMembers}
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
+                            {formatThousands(team.procesosCount)}
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-800">
+                            {formatHours(team.horasActividad)} h
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums text-blue-700 font-semibold">
+                            {formatHours(team.horasAutomatizadas)} h
+                          </td>
+                          <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-amber-800">
+                            {formatHours(team.horasManuales)} h
+                          </td>
+                        </tr>
+
+                        {isExpanded && (
+                          <tr className="bg-slate-50/80">
+                            <td colSpan={7} className="p-0 border-b border-slate-200">
+                              <div className="pl-8 pr-4 py-3 space-y-2">
+                                {team.gerenciaBreakdown.length === 0 ? (
+                                  <div className="text-xs text-slate-500 py-2">
+                                    Sin actividades para los filtros seleccionados en este equipo.
+                                  </div>
+                                ) : (
+                                  <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                                    <table className="w-full text-left border-collapse text-xs">
+                                      <thead>
+                                        <tr className="border-b border-slate-200 bg-slate-100/80 text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                                          <th className="py-2 px-3">Gerencia (clic para desglosar actividades)</th>
+                                          <th className="py-2 px-3 text-center">Colaboradores</th>
+                                          <th className="py-2 px-3 text-right">Actividades / Proc.</th>
+                                          <th className="py-2 px-3 text-right">Hrs Actividad</th>
+                                          <th className="py-2 px-3 text-right">Hrs Automatizadas</th>
+                                          <th className="py-2 px-3 text-right">Hrs Manuales</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-slate-100">
+                                        {team.gerenciaBreakdown.map((ger) => {
+                                          const gerKey = `${team.id}:::${ger.gerencia}`;
+                                          const isGerExpanded = Boolean(expandedGerencias[gerKey]);
+                                          return (
+                                            <React.Fragment key={ger.gerencia}>
+                                              <tr
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  toggleGerenciaExpand(team.id, ger.gerencia);
+                                                }}
+                                                className={`cursor-pointer transition-colors ${
+                                                  isGerExpanded
+                                                    ? 'bg-indigo-50/70'
+                                                    : 'hover:bg-slate-50'
+                                                }`}
+                                              >
+                                                <td className="py-2.5 px-3 font-semibold text-slate-900">
+                                                  <div className="flex items-center gap-2">
+                                                    {isGerExpanded ? (
+                                                      <ChevronDown className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                                    ) : (
+                                                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                                    )}
+                                                    <span>{ger.gerencia}</span>
+                                                  </div>
+                                                </td>
+                                                <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-600">
+                                                  {ger.activeMembersCount}
+                                                </td>
+                                                <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-slate-900">
+                                                  {formatThousands(ger.procesosCount)}
+                                                </td>
+                                                <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800">
+                                                  {formatHours(ger.horasActividad)} h
+                                                </td>
+                                                <td className="py-2.5 px-3 text-right font-mono tabular-nums text-blue-700 font-semibold">
+                                                  {formatHours(ger.horasAutomatizadas)} h
+                                                </td>
+                                                <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-amber-800">
+                                                  {formatHours(ger.horasManuales)} h
+                                                </td>
+                                              </tr>
+
+                                              {isGerExpanded && (
+                                                <tr
+                                                  onClick={(e) => e.stopPropagation()}
+                                                  className="bg-slate-50/90"
+                                                >
+                                                  <td colSpan={6} className="p-3 border-b border-slate-200">
+                                                    <div className="bg-white border border-slate-200 rounded-md overflow-x-auto">
+                                                      <table className="w-full text-left border-collapse text-[11px]">
+                                                        <thead>
+                                                          <tr className="border-b border-slate-200 bg-slate-100 text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                                                            <th className="py-2 px-2.5 w-8">#</th>
+                                                            <th className="py-2 px-2.5">Actividad / Proceso</th>
+                                                            <th className="py-2 px-2.5">Proceso Macro</th>
+                                                            <th className="py-2 px-2.5">Persona Encargada</th>
+                                                            <th className="py-2 px-2.5">Mes Entrega</th>
+                                                            <th className="py-2 px-2.5 text-right">Hrs Act.</th>
+                                                            <th className="py-2 px-2.5 text-right">Hrs Auto</th>
+                                                            <th className="py-2 px-2.5 text-right">Hrs Manual</th>
+                                                          </tr>
+                                                        </thead>
+                                                        <tbody className="divide-y divide-slate-100">
+                                                          {ger.items.map((act, aIdx) => (
+                                                            <tr key={act.id} className="hover:bg-slate-50">
+                                                              <td className="py-1.5 px-2.5 font-mono tabular-nums text-slate-400">
+                                                                {aIdx + 1}
+                                                              </td>
+                                                              <td className="py-1.5 px-2.5 font-semibold text-slate-900">
+                                                                {act.actividadProceso}
+                                                              </td>
+                                                              <td className="py-1.5 px-2.5 text-slate-600">
+                                                                {act.procesoMacro}
+                                                              </td>
+                                                              <td className="py-1.5 px-2.5 text-slate-800 font-medium whitespace-nowrap">
+                                                                <span className="inline-flex items-center gap-1">
+                                                                  {act.isNominaConfidential && (
+                                                                    <Lock className="w-3 h-3 text-emerald-700 shrink-0" />
+                                                                  )}
+                                                                  {act.memberName}
+                                                                </span>
+                                                              </td>
+                                                              <td className="py-1.5 px-2.5 text-blue-800 font-semibold whitespace-nowrap">
+                                                                {act.deliveryMonthLabel}
+                                                              </td>
+                                                              <td className="py-1.5 px-2.5 text-right font-mono tabular-nums text-slate-800">
+                                                                {formatHours(act.horasMensualesActividadTotal)}
+                                                              </td>
+                                                              <td className="py-1.5 px-2.5 text-right font-mono tabular-nums text-blue-700">
+                                                                {formatHours(act.horasMensualesAutomatizadasTotal)}
+                                                              </td>
+                                                              <td className="py-1.5 px-2.5 text-right font-mono tabular-nums font-bold text-amber-800">
+                                                                {formatHours(act.horasManualesTotal)}
+                                                              </td>
+                                                            </tr>
+                                                          ))}
+                                                        </tbody>
+                                                      </table>
+                                                    </div>
+                                                  </td>
+                                                </tr>
+                                              )}
+                                            </React.Fragment>
+                                          );
+                                        })}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
                     );
                   })}
                   <tr className="bg-slate-100/80 border-t-2 border-slate-200 font-bold text-slate-900">
@@ -1719,7 +1903,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                       <th className="py-3 px-3 min-w-[140px]">Mes Entrega 2027</th>
                       <th className="py-3 px-3 min-w-[230px]">Persona Encargada</th>
                       <th className="py-3 px-3 min-w-[190px]">Equipo</th>
-                      <th className="py-3 px-3 min-w-[160px]">RESPONSABLE DALI</th>
                       <th className="py-3 px-3 min-w-[180px]">GERENCIA</th>
                       <th className="py-3 px-3 min-w-[160px]">ÁREA / SUBÁREA</th>
                       <th className="py-3 px-3 min-w-[120px]">TIPO DE PROCESO</th>
@@ -1797,7 +1980,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                           <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
                             {item.teamLeader}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-700">{item.responsableDali}</td>
                           <td className="py-2.5 px-3 font-semibold text-slate-900">
                             {item.gerencia}
                           </td>
