@@ -97,7 +97,10 @@ export interface SubdireccionSummaryItem {
 
 export interface Plan2027EfRecord {
   id: string;
+  jefeEncargado?: string;
   responsableDali: string;
+  fechaInicioPlan?: string;
+  fechaFinPlan?: string;
   gerencia: string;
   areaSubArea: string;
   tipoProceso: string;
@@ -113,5 +116,7 @@ export interface Plan2027EfRecord {
   horasMensualesActividadTotal: number;
   horasMensualesAutomatizadasTotal: number;
   horasManualesTotal: number;
+  sourceRowNumber?: number;
+  isSectionEp?: boolean;
 }
 

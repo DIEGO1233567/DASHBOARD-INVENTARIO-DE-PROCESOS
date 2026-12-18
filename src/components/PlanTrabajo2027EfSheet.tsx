@@ -1,5 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
-import ExcelJS from 'exceljs';
+import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   Building2,
@@ -16,8 +15,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  ShieldAlert,
-  Upload,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -27,11 +24,11 @@ import {
   DEFAULT_SPREADSHEET_ID,
   fetchPlan2027EfData,
   GoogleApiDisabledError,
-  parsePlan2027EfExcelBuffer,
   requestGoogleAccessToken,
 } from '../services/googleDriveService';
 
 interface PlanTrabajo2027EfSheetProps {
+  mode?: 'ep' | 'ef';
   records: Plan2027EfRecord[];
   onUpdateRecords: (next: Plan2027EfRecord[]) => void;
   spreadsheetId?: string;
@@ -40,7 +37,7 @@ interface PlanTrabajo2027EfSheetProps {
 type TeamId = 'alexis' | 'zyanya' | 'diego';
 type MemberRole = 'Becario' | 'Especialista';
 
-interface TeamMemberConfig {
+export interface TeamMemberConfig {
   id: string;
   name: string;
   teamId: TeamId;
@@ -53,6 +50,7 @@ interface TeamMemberConfig {
 interface TeamConfig {
   id: TeamId;
   leader: string;
+  shortLeader: string;
   title: string;
   gerenciasLabel: string;
   accentDotClass: string;
@@ -78,25 +76,27 @@ const TEAMS: TeamConfig[] = [
   {
     id: 'alexis',
     leader: 'Alexis Ramírez Sánchez',
+    shortLeader: 'Alexis',
     title: 'Equipo Alexis Ramírez Sánchez',
-    gerenciasLabel: 'Activo fijo y servicios · Control de Ingresos · Control de Ingresos Operación',
+    gerenciasLabel: 'Asignación dinámica según Columna A (Alexis)',
     accentDotClass: 'bg-sky-600',
     badgeClass: 'bg-sky-50 text-sky-900 border-sky-200',
   },
   {
     id: 'zyanya',
     leader: 'Zyanya Daniela Velasco Ramírez',
+    shortLeader: 'Zyanya',
     title: 'Equipo Zyanya Daniela Velasco Ramírez',
-    gerenciasLabel:
-      'Sbb, Importadoras y Extranjeras LPC · Consolidación Información Financiera · Consolidación Operaciones',
+    gerenciasLabel: 'Asignación dinámica según Columna A (Zyanya)',
     accentDotClass: 'bg-violet-600',
     badgeClass: 'bg-violet-50 text-violet-900 border-violet-200',
   },
   {
     id: 'diego',
     leader: 'Diego Armando Martínez Patiño',
+    shortLeader: 'Diego',
     title: 'Equipo Diego Armando Martínez Patiño',
-    gerenciasLabel: 'CE - Gestión de Proveedores · Cuentas por Pagar · Nómina (Exclusivo Daniel)',
+    gerenciasLabel: 'Asignación dinámica según Columna A (Diego)',
     accentDotClass: 'bg-emerald-600',
     badgeClass: 'bg-emerald-50 text-emerald-900 border-emerald-200',
   },
@@ -184,7 +184,7 @@ const TEAM_MEMBERS: TeamMemberConfig[] = [
     teamId: 'diego',
     role: 'Especialista',
     maxPerMonth: 2,
-    targetRangeLabel: '1–2 proc/mes',
+    targetRangeLabel: '1–2 proc/mes · Sbb Diego & VENABO',
   },
   {
     id: 'karen-lizzeth',
@@ -205,23 +205,24 @@ const TEAM_MEMBERS: TeamMemberConfig[] = [
   },
 ];
 
-const OVERRIDES_STORAGE_KEY = 'liverpool_plan_2027_ef_overrides_v1';
-
 interface ManualOverride {
   memberId?: string;
   deliveryMonth?: number;
 }
 
-interface AssignedProcessItem extends Plan2027EfRecord {
+export interface AssignedProcessItem extends Plan2027EfRecord {
   teamId: TeamId;
   teamLeader: string;
   teamTitle: string;
   memberId: string;
   memberName: string;
-  memberRole: MemberRole;
+  memberRole: MemberRole | '';
   isNominaConfidential: boolean;
+  isExclusiveLocked: boolean;
+  exclusiveReason?: string;
   deliveryMonth: number; // 1..12
   deliveryMonthLabel: string;
+  deliveryMonthShort: string;
   effortHours: number;
 }
 
@@ -240,14 +241,132 @@ function isNominaRecord(rec: Plan2027EfRecord): boolean {
   return g.includes('NOMINA') || a === 'NOMINA' || a.startsWith('NOMINA ');
 }
 
-function resolveTeamForRecord(rec: Plan2027EfRecord): TeamId {
+function isSbbImportadorasRecord(rec: Plan2027EfRecord): boolean {
+  const g = stripAccentsUpper(rec.gerencia);
+  return g.includes('SBB') || g.includes('IMPORTADORAS') || g.includes('EXTRANJERAS');
+}
+
+function isConsolidacionVenaboRecord(rec: Plan2027EfRecord): boolean {
+  const g = stripAccentsUpper(rec.gerencia);
+  const act = stripAccentsUpper(rec.actividadProceso);
+  const macro = stripAccentsUpper(rec.procesoMacro);
+  const isConsOp =
+    g.includes('CONSOLIDACION OPERACION') ||
+    g.includes('CONSOLIDACION DE OPERACION') ||
+    g.includes('CONSOLIDACION OP') ||
+    g.includes('DILISA');
+  const isVenabo = act.includes('VENABO') || macro.includes('VENABO');
+  return isConsOp && isVenabo;
+}
+
+function isBalanceGeneralContext(rec: Plan2027EfRecord): boolean {
   const g = stripAccentsUpper(rec.gerencia);
   const a = stripAccentsUpper(rec.areaSubArea);
-  const resp = stripAccentsUpper(rec.responsableDali);
+  const m = stripAccentsUpper(rec.procesoMacro);
+  const act = stripAccentsUpper(rec.actividadProceso);
+  return (
+    g.includes('BALANCE GENERAL') ||
+    a.includes('BALANCE GENERAL') ||
+    m.includes('BALANCE GENERAL') ||
+    act.includes('BALANCE GENERAL') ||
+    g === 'BALANCE' ||
+    a === 'BALANCE'
+  );
+}
 
-  // Equipo Diego Armando Martínez Patiño: CE - Gestión de Proveedores, Cuentas por Pagar, Nomina
+function getBalanceGeneralExclusiveRule(
+  rec: Plan2027EfRecord,
+  resolvedTeamId: TeamId
+): { memberId: string; reason: string } | null {
+  const g = stripAccentsUpper(rec.gerencia);
+  const a = stripAccentsUpper(rec.areaSubArea);
+  const m = stripAccentsUpper(rec.procesoMacro);
+  const act = stripAccentsUpper(rec.actividadProceso);
+  const hay = `${g} | ${a} | ${m} | ${act}`;
+  const inBalance = isBalanceGeneralContext(rec);
+
+  if (!inBalance && resolvedTeamId !== 'diego') {
+    return null;
+  }
+
+  if (hay.includes('CAPITAL CONTABLE')) {
+    return {
+      memberId: 'karen-lizzeth',
+      reason: 'Balance General · Capital Contable (asignado a Karen Lizzeth Rivera Cid)',
+    };
+  }
+
+  if (hay.includes('INVERSIONES') || (inBalance && hay.includes('INVERSION'))) {
+    return {
+      memberId: 'oscar-andres',
+      reason: 'Balance General · Inversiones (asignado a Oscar Andrés Bucio Cruz)',
+    };
+  }
+
+  const isCeGestionProveedores =
+    g.includes('GESTION DE PROVEEDORES') ||
+    g.includes('CONTABILIDAD ELECTRONICA') ||
+    g.startsWith('CE ');
+  const hasAsociadosAcreedores =
+    hay.includes('ASOCIADOS') ||
+    hay.includes('ACREEDORES DIVERSOS') ||
+    hay.includes('ACREEDORES');
+
+  if (
+    hasAsociadosAcreedores ||
+    (inBalance && hay.includes('PROVEEDORES') && !isCeGestionProveedores)
+  ) {
+    return {
+      memberId: 'ana-catherine',
+      reason:
+        'Balance General · Asociados / Proveedores / Acreedores Diversos (asignado a Ana Catherine Vázquez Díaz)',
+    };
+  }
+
+  if (
+    (inBalance && hay.includes('CLIENTES')) ||
+    (resolvedTeamId === 'diego' &&
+      (a.includes('CLIENTES') || m.includes('CLIENTES') || act.includes('CLIENTES')))
+  ) {
+    return {
+      memberId: 'ericka-itzel',
+      reason: 'Balance General · Clientes (asignado a Ericka Itzel Velázquez Fonseca)',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Resolves the responsible Team based primarily on Column A (Jefe encargado),
+ * enforcing exclusive Diego team owners (Nómina, VENABO, Balance General accounts),
+ * and falling back to Gerencia only if Column A is empty/unrecognized.
+ */
+function resolveTeamForRecord(rec: Plan2027EfRecord): TeamId {
+  // Exclusive overrides force the team of their exclusive owner (Diego's team)
+  if (
+    isNominaRecord(rec) ||
+    isConsolidacionVenaboRecord(rec) ||
+    (isBalanceGeneralContext(rec) && getBalanceGeneralExclusiveRule(rec, 'diego') !== null)
+  ) {
+    return 'diego';
+  }
+
+  // Primary rule: Column A ("Jefe encargado") specifies Diego / Alexis / Zyanya
+  const jefe = stripAccentsUpper(rec.jefeEncargado || rec.responsableDali);
+  if (jefe && jefe !== 'SIN ASIGNAR') {
+    if (jefe.includes('DIEGO') || jefe.includes('MARTINEZ PATINO')) return 'diego';
+    if (jefe.includes('ZYAN') || jefe.includes('ZYANYA') || jefe.includes('VELASCO')) return 'zyanya';
+    if (jefe.includes('ALEXIS') || jefe.includes('RAMIREZ SANCHEZ')) return 'alexis';
+  }
+
+  // Fallback by Gerencia / Area if Column A was blank
+  const g = stripAccentsUpper(rec.gerencia);
+  const a = stripAccentsUpper(rec.areaSubArea);
+
   if (
     g.includes('NOMINA') ||
+    g.includes('BALANCE GENERAL') ||
     g.includes('CUENTAS POR PAGAR') ||
     g.includes('CXP') ||
     g.includes('GESTION DE PROVEEDORES') ||
@@ -260,7 +379,6 @@ function resolveTeamForRecord(rec: Plan2027EfRecord): TeamId {
     return 'diego';
   }
 
-  // Equipo Zyanya Daniela Velasco Ramírez: Sbb, Importadoras y Extranjeras LPC, Consolidación Info Fin, Consolidación Oper
   if (
     g.includes('SBB') ||
     g.includes('IMPORTADORAS') ||
@@ -275,7 +393,6 @@ function resolveTeamForRecord(rec: Plan2027EfRecord): TeamId {
     return 'zyanya';
   }
 
-  // Equipo Alexis Ramírez Sánchez: Activo fijo y servicios, Control de Ingresos, Control de Ingresos Operacion
   if (
     g.includes('ACTIVO FIJO') ||
     g.includes('SERVICIOS') ||
@@ -289,17 +406,46 @@ function resolveTeamForRecord(rec: Plan2027EfRecord): TeamId {
     return 'alexis';
   }
 
-  // Secondary check on Area/Subarea
   if (a.includes('NOMINA') || a.includes('CXP') || a.includes('PROVEEDOR')) return 'diego';
   if (a.includes('CONSOLID') || a.includes('IMPORTADOR') || a.includes('SBB')) return 'zyanya';
   if (a.includes('ACTIVO FIJO') || a.includes('INGRESO')) return 'alexis';
 
-  // Fallback by RESPONSABLE DALI
-  if (resp.includes('DIEGO')) return 'diego';
-  if (resp.includes('ZYANYA') || resp.includes('ZYAN')) return 'zyanya';
-  if (resp.includes('ALEXIS')) return 'alexis';
-
   return 'alexis';
+}
+
+function getExclusiveMemberRule(
+  rec: Plan2027EfRecord,
+  resolvedTeamId: TeamId
+): { memberId: string; reason: string; isNomina: boolean } | null {
+  if (isNominaRecord(rec)) {
+    return {
+      memberId: 'daniel-garcia',
+      reason: 'Nómina confidencial (exclusivo Daniel García Velázquez)',
+      isNomina: true,
+    };
+  }
+  if (isConsolidacionVenaboRecord(rec)) {
+    return {
+      memberId: 'oscar-andres',
+      reason: 'Validación VENABO de Consolidación Operaciones (exclusivo Oscar Andrés Bucio Cruz)',
+      isNomina: false,
+    };
+  }
+  if (resolvedTeamId === 'diego' && isSbbImportadorasRecord(rec)) {
+    return {
+      memberId: 'oscar-andres',
+      reason: 'Sbb, Importadoras y Extranjeras LPC de Diego (exclusivo Oscar Andrés Bucio Cruz)',
+      isNomina: false,
+    };
+  }
+  const balanceRule = getBalanceGeneralExclusiveRule(rec, resolvedTeamId);
+  if (balanceRule) {
+    return {
+      ...balanceRule,
+      isNomina: false,
+    };
+  }
+  return null;
 }
 
 function getEffortHours(rec: Plan2027EfRecord): number {
@@ -308,12 +454,142 @@ function getEffortHours(rec: Plan2027EfRecord): number {
   return 0;
 }
 
+const SPANISH_MONTH_NAMES = [
+  'ENERO',
+  'FEBRERO',
+  'MARZO',
+  'ABRIL',
+  'MAYO',
+  'JUNIO',
+  'JULIO',
+  'AGOSTO',
+  'SEPTIEMBRE',
+  'OCTUBRE',
+  'NOVIEMBRE',
+  'DICIEMBRE',
+];
+
+function detectFechaInicioIsMonthFirst(rawDates: string[]): boolean {
+  let seenFirstGt12 = false;
+  let seenSecondGt12 = false;
+  let firstIsOneCount = 0;
+  let secondIsOneCount = 0;
+
+  for (const raw of rawDates) {
+    const s = String(raw || '').trim();
+    const m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+    if (!m) continue;
+    const p1 = Number(m[1]);
+    const p2 = Number(m[2]);
+    if (p1 > 12) seenFirstGt12 = true;
+    if (p2 > 12) seenSecondGt12 = true;
+    if (p1 === 1 && p2 >= 1 && p2 <= 12) firstIsOneCount += 1;
+    if (p2 === 1 && p1 >= 1 && p1 <= 12) secondIsOneCount += 1;
+  }
+
+  if (seenSecondGt12 && !seenFirstGt12) return true;
+  if (seenFirstGt12 && !seenSecondGt12) return false;
+  if (secondIsOneCount > firstIsOneCount && secondIsOneCount >= 2) return true;
+  return false;
+}
+
+function parseMonthFromFechaInicio(raw: string, monthFirstLocale: boolean): number | null {
+  const s = String(raw || '').trim();
+  const n = stripAccentsUpper(s);
+  if (!n || n === '-' || n === 'N/A' || n === 'SIN ASIGNAR') return null;
+
+  const iso = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/);
+  if (iso) {
+    const mo = Number(iso[2]);
+    if (mo >= 1 && mo <= 12) return mo;
+  }
+
+  const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+  if (dmy) {
+    const p1 = Number(dmy[1]);
+    const p2 = Number(dmy[2]);
+    let day = monthFirstLocale ? p2 : p1;
+    let month = monthFirstLocale ? p1 : p2;
+    if (month > 12 && day <= 12) {
+      month = day;
+    }
+    if (month >= 1 && month <= 12) return month;
+  }
+
+  const mIdx = SPANISH_MONTH_NAMES.findIndex((m) => n.includes(m) || n.includes(m.slice(0, 3)));
+  return mIdx !== -1 ? mIdx + 1 : null;
+}
+
+function resolveSheetMember(
+  rawName: string,
+  fallbackTeamId: TeamId,
+  puesto: string,
+  dynamicMembersMap: Map<string, TeamMemberConfig>
+): TeamMemberConfig | null {
+  const trimmed = String(rawName || '').replace(/\s+/g, ' ').trim();
+  const n = stripAccentsUpper(trimmed);
+  if (
+    !n ||
+    n === '-' ||
+    n === 'N/A' ||
+    n === 'SIN ASIGNAR' ||
+    n === 'PENDIENTE' ||
+    n === 'POR ASIGNAR' ||
+    n === 'NO APLICA'
+  ) {
+    return null;
+  }
+
+  const prioritized = [
+    ...TEAM_MEMBERS.filter((m) => m.teamId === fallbackTeamId),
+    ...TEAM_MEMBERS.filter((m) => m.teamId !== fallbackTeamId),
+  ];
+
+  // 1. Exact full name match
+  const exact = prioritized.find((m) => stripAccentsUpper(m.name) === n);
+  if (exact) return exact;
+
+  // 2. Unique substring match
+  const subMatches = prioritized.filter((m) => {
+    const mn = stripAccentsUpper(m.name);
+    return mn.includes(n) || n.includes(mn);
+  });
+  if (subMatches.length === 1) return subMatches[0];
+
+  // 3. Token match (all >=3-char tokens match start of a word in member's name)
+  const tokens = n
+    .replace(/[^A-Z0-9 ]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+  if (tokens.length > 0) {
+    const tokenMatch = prioritized.find((m) => {
+      const mTokens = stripAccentsUpper(m.name).split(/\s+/);
+      return tokens.every((t) => mTokens.some((mt) => mt === t || mt.startsWith(t)));
+    });
+    if (tokenMatch) return tokenMatch;
+  }
+
+  // 4. Dynamic member entry for any name in RESPONSABLE DALI not in TEAM_MEMBERS
+  const dynKey = `${fallbackTeamId}:::${n}`;
+  const existingDyn = dynamicMembersMap.get(dynKey);
+  if (existingDyn) return existingDyn;
+
+  const isBecario = stripAccentsUpper(puesto).includes('BECARIO');
+  const created: TeamMemberConfig = {
+    id: `dali-${fallbackTeamId}-${n.replace(/[^A-Z0-9]+/g, '-').toLowerCase()}`,
+    name: trimmed,
+    teamId: fallbackTeamId,
+    role: isBecario ? 'Becario' : 'Especialista',
+    maxPerMonth: isBecario ? 1 : 2,
+    targetRangeLabel: 'Asignado en RESPONSABLE DALI',
+  };
+  dynamicMembersMap.set(dynKey, created);
+  return created;
+}
+
 /**
- * Distributes processes within each team equitably by process count first and effort hours second,
- * strictly enforcing:
- * - Nómina -> Daniel García Velázquez ONLY
- * - Becarios -> 1 process/month (yearly target cap 12, overflow only if total team volume demands it)
- * - Especialistas -> 1–2 processes/month adjusted by monthly hours
+ * Assigns processes using RESPONSABLE DALI and FECHA INICIO PLAN from "PLAN DE TRABAJO 2027 EF",
+ * falling back to equitable auto-distribution and monthly scheduling only for unassigned rows.
  */
 function buildWorkPlanDistribution(
   records: Plan2027EfRecord[],
@@ -321,15 +597,27 @@ function buildWorkPlanDistribution(
 ): AssignedProcessItem[] {
   if (!records || records.length === 0) return [];
 
+  const isMonthFirstDates = detectFechaInicioIsMonthFirst(
+    records.map((r) => r.fechaInicioPlan || '')
+  );
+
   const memberById = new Map<string, TeamMemberConfig>();
   TEAM_MEMBERS.forEach((m) => memberById.set(m.id, m));
+  const dynamicMembersMap = new Map<string, TeamMemberConfig>();
 
   const teamById = new Map<TeamId, TeamConfig>();
   TEAMS.forEach((t) => teamById.set(t.id, t));
 
-  const danielMember = TEAM_MEMBERS.find((m) => m.isNominaExclusive)!;
+  interface PendingAssignment {
+    rec: Plan2027EfRecord;
+    teamId: TeamId;
+    member: TeamMemberConfig | null;
+    effort: number;
+    isNomina: boolean;
+    isExclusiveLocked: boolean;
+    exclusiveReason?: string;
+  }
 
-  // Group records by team
   const recordsByTeam: Record<TeamId, Plan2027EfRecord[]> = {
     alexis: [],
     zyanya: [],
@@ -339,248 +627,289 @@ function buildWorkPlanDistribution(
   records.forEach((rec) => {
     const teamId = resolveTeamForRecord(rec);
     recordsByTeam[teamId].push(rec);
+    const sheetMem = resolveSheetMember(rec.responsableDali, teamId, rec.puesto, dynamicMembersMap);
+    if (sheetMem) memberById.set(sheetMem.id, sheetMem);
   });
 
-  // Track assigned records per member
-  const memberBuckets = new Map<string, { rec: Plan2027EfRecord; effort: number; isNomina: boolean }[]>();
-  TEAM_MEMBERS.forEach((m) => memberBuckets.set(m.id, []));
-
-  const memberStats = new Map<string, { count: number; hours: number }>();
-  TEAM_MEMBERS.forEach((m) => memberStats.set(m.id, { count: 0, hours: 0 }));
-
-  const recordToAssignedMember = new Map<string, TeamMemberConfig>();
+  const allAssignments: PendingAssignment[] = [];
 
   (['alexis', 'zyanya', 'diego'] as TeamId[]).forEach((teamId) => {
     const teamRecords = recordsByTeam[teamId];
-    const teamMembers = TEAM_MEMBERS.filter((m) => m.teamId === teamId);
-
-    // 1. Separate confidential Nómina processes (strictly assigned to Daniel García Velázquez)
-    const nominaList: Plan2027EfRecord[] = [];
-    const generalList: Plan2027EfRecord[] = [];
 
     teamRecords.forEach((rec) => {
-      if (isNominaRecord(rec)) {
-        nominaList.push(rec);
-      } else {
-        generalList.push(rec);
-      }
-    });
-
-    // Assign all Nómina items first to Daniel so his baseline count & hours are respected
-    nominaList
-      .slice()
-      .sort((a, b) => getEffortHours(b) - getEffortHours(a))
-      .forEach((rec) => {
-        const effort = getEffortHours(rec);
-        memberBuckets.get(danielMember.id)!.push({ rec, effort, isNomina: true });
-        const st = memberStats.get(danielMember.id)!;
-        st.count += 1;
-        st.hours += effort;
-        recordToAssignedMember.set(rec.id, danielMember);
-      });
-
-    // 2. Apply any non-Nómina manual member overrides first so counts stay balanced around them
-    const remainingGeneral: Plan2027EfRecord[] = [];
-    generalList.forEach((rec) => {
       const ov = overrides[rec.id];
-      if (ov?.memberId) {
+      const effort = getEffortHours(rec);
+
+      // 1. Manual dropdown override in Hoja 6
+      if (ov?.memberId !== undefined) {
+        if (ov.memberId === '') {
+          allAssignments.push({
+            rec,
+            teamId,
+            member: null,
+            effort,
+            isNomina: isNominaRecord(rec),
+            isExclusiveLocked: false,
+          });
+          return;
+        }
         const chosen = memberById.get(ov.memberId);
-        if (chosen && chosen.teamId === teamId) {
-          const effort = getEffortHours(rec);
-          memberBuckets.get(chosen.id)!.push({ rec, effort, isNomina: false });
-          const st = memberStats.get(chosen.id)!;
-          st.count += 1;
-          st.hours += effort;
-          recordToAssignedMember.set(rec.id, chosen);
+        if (chosen) {
+          allAssignments.push({
+            rec,
+            teamId,
+            member: chosen,
+            effort,
+            isNomina: isNominaRecord(rec),
+            isExclusiveLocked: false,
+          });
           return;
         }
       }
-      remainingGeneral.push(rec);
-    });
 
-    // 3. Distribute remaining processes sorted descending by hours -> LPT balancing by (count, hours)
-    remainingGeneral
-      .slice()
-      .sort((a, b) => {
-        const diff = getEffortHours(b) - getEffortHours(a);
-        if (Math.abs(diff) > 0.01) return diff;
-        return b.horasMensualesActividadTotal - a.horasMensualesActividadTotal;
-      })
-      .forEach((rec) => {
-        const effort = getEffortHours(rec);
-
-        // Yearly target cap: 12 for Becarios (1/month), 24 for Especialistas (1-2/month)
-        let candidates = teamMembers.filter((m) => {
-          const st = memberStats.get(m.id)!;
-          return st.count < m.maxPerMonth * 12;
+      // 2. Person assigned directly in RESPONSABLE DALI column of PLAN DE TRABAJO 2027 EF
+      const sheetMember = resolveSheetMember(
+        rec.responsableDali,
+        teamId,
+        rec.puesto,
+        dynamicMembersMap
+      );
+      if (sheetMember) {
+        memberById.set(sheetMember.id, sheetMember);
+        allAssignments.push({
+          rec,
+          teamId,
+          member: sheetMember,
+          effort,
+          isNomina: isNominaRecord(rec),
+          isExclusiveLocked: false,
         });
-
-        // If every member reached 12 or 24/yr, keep becarios <= 12 first if specialists can still take more; else open to all
-        if (candidates.length === 0) {
-          const specialists = teamMembers.filter((m) => m.role === 'Especialista');
-          candidates = specialists.length > 0 ? specialists : teamMembers;
-        }
-
-        // Pick member with smallest count first; tie-breaker: smallest total hours
-        candidates.sort((a, b) => {
-          const sa = memberStats.get(a.id)!;
-          const sb = memberStats.get(b.id)!;
-          if (sa.count !== sb.count) return sa.count - sb.count;
-          if (Math.abs(sa.hours - sb.hours) > 0.01) return sa.hours - sb.hours;
-          // Slight tie-breaker: especialistas vs becarios order preserved
-          return 0;
-        });
-
-        const chosen = candidates[0];
-        memberBuckets.get(chosen.id)!.push({ rec, effort, isNomina: false });
-        const st = memberStats.get(chosen.id)!;
-        st.count += 1;
-        st.hours += effort;
-        recordToAssignedMember.set(rec.id, chosen);
-      });
-  });
-
-  // 4. Schedule delivery months (Ene..Dic 2027) per collaborator
-  const result: AssignedProcessItem[] = [];
-
-  TEAM_MEMBERS.forEach((member) => {
-    const items = memberBuckets.get(member.id) || [];
-    if (items.length === 0) return;
-
-    const monthCounts = new Array(12).fill(0);
-    const monthHours = new Array(12).fill(0);
-    const assignedMonthByRecId = new Map<string, number>();
-
-    // First lock any manual delivery month overrides
-    const unscheduled: { rec: Plan2027EfRecord; effort: number; isNomina: boolean }[] = [];
-    items.forEach((item) => {
-      const ov = overrides[item.rec.id];
-      if (ov?.deliveryMonth && ov.deliveryMonth >= 1 && ov.deliveryMonth <= 12) {
-        assignedMonthByRecId.set(item.rec.id, ov.deliveryMonth);
-        monthCounts[ov.deliveryMonth - 1] += 1;
-        monthHours[ov.deliveryMonth - 1] += item.effort;
-      } else {
-        unscheduled.push(item);
+        return;
       }
-    });
 
-    // Sort unscheduled items descending by effort hours
-    unscheduled.sort((a, b) => b.effort - a.effort);
-
-    if (member.role === 'Becario') {
-      // Becario: strictly 1 process per month across Ene..Dic 2027 (if <=12, fills empty months sequentially/balanced)
-      unscheduled.forEach((item) => {
-        // Find months with 0 tasks first (starting from Jan -> Dec), or lowest count + lowest hours
-        let bestIdx = 0;
-        let foundEmpty = false;
-        for (let m = 0; m < 12; m++) {
-          if (monthCounts[m] === 0) {
-            bestIdx = m;
-            foundEmpty = true;
-            break;
-          }
-        }
-        if (!foundEmpty) {
-          for (let m = 1; m < 12; m++) {
-            if (
-              monthCounts[m] < monthCounts[bestIdx] ||
-              (monthCounts[m] === monthCounts[bestIdx] && monthHours[m] < monthHours[bestIdx])
-            ) {
-              bestIdx = m;
-            }
-          }
-        }
-        monthCounts[bestIdx] += 1;
-        monthHours[bestIdx] += item.effort;
-        assignedMonthByRecId.set(item.rec.id, bestIdx + 1);
-      });
-    } else {
-      // Especialista: between 1 and 2 processes/month, adjusted to hours so heavy tasks never stack
-      // Pass 1: Ensure every empty month (count === 0) receives 1 of the heavier processes first
-      const remainingSecondPass: { rec: Plan2027EfRecord; effort: number; isNomina: boolean }[] = [];
-      unscheduled.forEach((item) => {
-        let emptyIdx = -1;
-        for (let m = 0; m < 12; m++) {
-          if (monthCounts[m] === 0) {
-            emptyIdx = m;
-            break;
-          }
-        }
-        if (emptyIdx !== -1) {
-          monthCounts[emptyIdx] += 1;
-          monthHours[emptyIdx] += item.effort;
-          assignedMonthByRecId.set(item.rec.id, emptyIdx + 1);
-        } else {
-          remainingSecondPass.push(item);
-        }
-      });
-
-      // Pass 2: Place lighter processes into months with count < 2 choosing the lowest total monthly hours first
-      remainingSecondPass.forEach((item) => {
-        let candidateIndices = [];
-        for (let m = 0; m < 12; m++) {
-          if (monthCounts[m] < 2) candidateIndices.push(m);
-        }
-        if (candidateIndices.length === 0) {
-          candidateIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-        }
-
-        candidateIndices.sort((a, b) => {
-          if (monthCounts[a] !== monthCounts[b]) return monthCounts[a] - monthCounts[b];
-          if (Math.abs(monthHours[a] - monthHours[b]) > 0.01) return monthHours[a] - monthHours[b];
-          return b - a; // Prefer later months on exact tie so heavy early months stay balanced
-        });
-
-        const bestIdx = candidateIndices[0];
-        monthCounts[bestIdx] += 1;
-        monthHours[bestIdx] += item.effort;
-        assignedMonthByRecId.set(item.rec.id, bestIdx + 1);
-      });
-    }
-
-    const team = teamById.get(member.teamId)!;
-    items.forEach((item) => {
-      const mNum = assignedMonthByRecId.get(item.rec.id) || 1;
-      const mMeta = MONTHS_2027.find((x) => x.index === mNum) || MONTHS_2027[0];
-      result.push({
-        ...item.rec,
-        teamId: member.teamId,
-        teamLeader: team.leader,
-        teamTitle: team.title,
-        memberId: member.id,
-        memberName: member.name,
-        memberRole: member.role,
-        isNominaConfidential: item.isNomina,
-        deliveryMonth: mNum,
-        deliveryMonthLabel: mMeta.label,
-        effortHours: item.effort,
+      // 3. No person assigned in RESPONSABLE DALI -> leave Persona Encargada empty
+      allAssignments.push({
+        rec,
+        teamId,
+        member: null,
+        effort,
+        isNomina: isNominaRecord(rec),
+        isExclusiveLocked: false,
       });
     });
   });
 
-  // Sort final list chronologically by month, then team, then member, then hours desc
+  // 4. Monthly Delivery Scheduling (Ene..Dic 2027)
+  // Priority rules:
+  // - Prioritize Gerencias with MORE total processes
+  // - Aim for minimum 1 delivery per month for every Gerencia
+  // - Within each Gerencia, sort processes by hours descending (heaviest first)
+  // - Respect Becario (max 1/month) & Especialista (1-2/month) capacity
+  const memberMonthCounts = new Map<string, number[]>();
+  const memberMonthHours = new Map<string, number[]>();
+  const ensureMemberMonths = (memberId: string) => {
+    if (!memberMonthCounts.has(memberId)) {
+      memberMonthCounts.set(memberId, new Array(12).fill(0));
+      memberMonthHours.set(memberId, new Array(12).fill(0));
+    }
+  };
+  TEAM_MEMBERS.forEach((m) => ensureMemberMonths(m.id));
+  allAssignments.forEach((a) => {
+    if (a.member) ensureMemberMonths(a.member.id);
+  });
+
+  const assignedMonthByRecId = new Map<string, number>();
+  const gerenciaMonthHasItem = new Map<string, Set<number>>();
+
+  // Lock any manual month overrides or sheet FECHA INICIO PLAN months first
+  const unscheduled: PendingAssignment[] = [];
+  allAssignments.forEach((item) => {
+    const gerKey = stripAccentsUpper(item.rec.gerencia);
+    if (!gerenciaMonthHasItem.has(gerKey)) {
+      gerenciaMonthHasItem.set(gerKey, new Set());
+    }
+    const ov = overrides[item.rec.id];
+    const sheetMonth = parseMonthFromFechaInicio(item.rec.fechaInicioPlan || '', isMonthFirstDates);
+    const chosenPreMonth =
+      ov?.deliveryMonth && ov.deliveryMonth >= 1 && ov.deliveryMonth <= 12
+        ? ov.deliveryMonth
+        : sheetMonth;
+
+    if (chosenPreMonth && chosenPreMonth >= 1 && chosenPreMonth <= 12) {
+      assignedMonthByRecId.set(item.rec.id, chosenPreMonth);
+      if (item.member) {
+        memberMonthCounts.get(item.member.id)![chosenPreMonth - 1] += 1;
+        memberMonthHours.get(item.member.id)![chosenPreMonth - 1] += item.effort;
+      }
+      gerenciaMonthHasItem.get(gerKey)!.add(chosenPreMonth);
+    } else {
+      unscheduled.push(item);
+    }
+  });
+
+  // Group all items by Gerencia to determine total Gerencia size priority
+  const totalCountByGerencia = new Map<string, number>();
+  const totalHoursByGerencia = new Map<string, number>();
+  allAssignments.forEach((it) => {
+    const gKey = stripAccentsUpper(it.rec.gerencia);
+    totalCountByGerencia.set(gKey, (totalCountByGerencia.get(gKey) || 0) + 1);
+    totalHoursByGerencia.set(gKey, (totalHoursByGerencia.get(gKey) || 0) + it.effort);
+  });
+
+  const unscheduledByGerencia = new Map<string, PendingAssignment[]>();
+  unscheduled.forEach((it) => {
+    const gKey = stripAccentsUpper(it.rec.gerencia);
+    const list = unscheduledByGerencia.get(gKey) || [];
+    list.push(it);
+    unscheduledByGerencia.set(gKey, list);
+  });
+
+  // Sort within each Gerencia by hours descending (mayor a menor)
+  unscheduledByGerencia.forEach((list) => {
+    list.sort((a, b) => {
+      if (Math.abs(b.effort - a.effort) > 0.01) return b.effort - a.effort;
+      return b.rec.horasMensualesActividadTotal - a.rec.horasMensualesActividadTotal;
+    });
+  });
+
+  // Order Gerencias by total process count descending (tie-breaker: total hours descending)
+  const orderedGerenciaKeys = Array.from(unscheduledByGerencia.keys()).sort((a, b) => {
+    const countDiff = (totalCountByGerencia.get(b) || 0) - (totalCountByGerencia.get(a) || 0);
+    if (countDiff !== 0) return countDiff;
+    return (totalHoursByGerencia.get(b) || 0) - (totalHoursByGerencia.get(a) || 0);
+  });
+
+  // Round 1: Ensure minimum 1 delivery per month per Gerencia (Ene -> Dic 2027), largest Gerencias & highest hours first
+  for (let m = 1; m <= 12; m++) {
+    for (const gKey of orderedGerenciaKeys) {
+      const coveredMonths = gerenciaMonthHasItem.get(gKey)!;
+      if (coveredMonths.has(m)) continue;
+
+      const queue = unscheduledByGerencia.get(gKey);
+      if (!queue || queue.length === 0) continue;
+
+      // Pick the highest-hour process whose assigned member still has monthly capacity in month m
+      const pickedIdx = queue.findIndex((item) => {
+        if (!item.member) return true;
+        const mCounts = memberMonthCounts.get(item.member.id)!;
+        return mCounts[m - 1] < item.member.maxPerMonth;
+      });
+
+      if (pickedIdx !== -1) {
+        const [picked] = queue.splice(pickedIdx, 1);
+        assignedMonthByRecId.set(picked.rec.id, m);
+        if (picked.member) {
+          memberMonthCounts.get(picked.member.id)![m - 1] += 1;
+          memberMonthHours.get(picked.member.id)![m - 1] += picked.effort;
+        }
+        coveredMonths.add(m);
+      }
+    }
+  }
+
+  // Round 2: Place remaining processes prioritizing largest Gerencias first & highest hours first
+  for (const gKey of orderedGerenciaKeys) {
+    const queue = unscheduledByGerencia.get(gKey) || [];
+    for (const item of queue) {
+      if (!item.member) {
+        assignedMonthByRecId.set(item.rec.id, 1);
+        continue;
+      }
+
+      const mCounts = memberMonthCounts.get(item.member.id)!;
+      const mHours = memberMonthHours.get(item.member.id)!;
+      const cap = item.member.maxPerMonth;
+
+      // Eligible months under monthly capacity
+      const availableMonths: number[] = [];
+      for (let m = 1; m <= 12; m++) {
+        if (mCounts[m - 1] < cap) availableMonths.push(m);
+      }
+
+      let chosenMonth = 1;
+      if (availableMonths.length > 0) {
+        // Prefer months where member currently has 0 tasks first (so months fill evenly),
+        // otherwise earliest months with lowest monthly hours to avoid stacking heavy tasks
+        availableMonths.sort((a, b) => {
+          const aEmpty = mCounts[a - 1] === 0 ? 0 : 1;
+          const bEmpty = mCounts[b - 1] === 0 ? 0 : 1;
+          if (aEmpty !== bEmpty) return aEmpty - bEmpty;
+          // Prefer earlier month in priority order unless another available month has significantly fewer hours
+          if (Math.abs(mHours[a - 1] - mHours[b - 1]) > 5 && mCounts[a - 1] > 0 && mCounts[b - 1] > 0) {
+            return mHours[a - 1] - mHours[b - 1];
+          }
+          return a - b;
+        });
+        chosenMonth = availableMonths[0];
+      } else {
+        // Overflow fallback (>12 for becario or >24 for specialist): lowest count then lowest hours
+        const allMonths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        allMonths.sort((a, b) => {
+          if (mCounts[a - 1] !== mCounts[b - 1]) return mCounts[a - 1] - mCounts[b - 1];
+          if (Math.abs(mHours[a - 1] - mHours[b - 1]) > 0.01) return mHours[a - 1] - mHours[b - 1];
+          return a - b;
+        });
+        chosenMonth = allMonths[0];
+      }
+
+      assignedMonthByRecId.set(item.rec.id, chosenMonth);
+      mCounts[chosenMonth - 1] += 1;
+      mHours[chosenMonth - 1] += item.effort;
+    }
+  }
+
+  const result: AssignedProcessItem[] = allAssignments.map((item) => {
+    const team = teamById.get(item.teamId)!;
+    const mNum = assignedMonthByRecId.get(item.rec.id) || 1;
+    const mMeta = MONTHS_2027.find((x) => x.index === mNum) || MONTHS_2027[0];
+    return {
+      ...item.rec,
+      teamId: item.teamId,
+      teamLeader: team.leader,
+      teamTitle: team.title,
+      memberId: item.member ? item.member.id : '',
+      memberName: item.member ? item.member.name : '',
+      memberRole: item.member ? item.member.role : '',
+      isNominaConfidential: item.isNomina,
+      isExclusiveLocked: item.isExclusiveLocked,
+      exclusiveReason: item.exclusiveReason,
+      deliveryMonth: mNum,
+      deliveryMonthLabel: mMeta.label,
+      deliveryMonthShort: mMeta.short,
+      effortHours: item.effort,
+    };
+  });
+
+  // Sort chronologically by deliveryMonth, then Gerencia priority, then effort hours desc
   result.sort((a, b) => {
     if (a.deliveryMonth !== b.deliveryMonth) return a.deliveryMonth - b.deliveryMonth;
-    if (a.teamId !== b.teamId) return a.teamId.localeCompare(b.teamId);
-    if (a.memberName !== b.memberName) return a.memberName.localeCompare(b.memberName, 'es');
-    return b.effortHours - a.effortHours;
+    const gA = totalCountByGerencia.get(stripAccentsUpper(a.gerencia)) || 0;
+    const gB = totalCountByGerencia.get(stripAccentsUpper(b.gerencia)) || 0;
+    if (gA !== gB) return gB - gA;
+    if (Math.abs(b.effortHours - a.effortHours) > 0.01) return b.effortHours - a.effortHours;
+    return a.memberName.localeCompare(b.memberName, 'es');
   });
 
   return result;
 }
 
 export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
+  mode = 'ef',
   records,
   onUpdateRecords,
-  spreadsheetId,
 }) => {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isEpMode = mode === 'ep';
+  const overridesStorageKey = isEpMode
+    ? 'liverpool_plan_2027_ep_overrides_v1'
+    : 'liverpool_plan_2027_ef_overrides_v1';
 
   const [selectedTeam, setSelectedTeam] = useState<'ALL' | TeamId>('ALL');
   const [selectedMemberId, setSelectedMemberId] = useState<string>('ALL');
   const [selectedGerencia, setSelectedGerencia] = useState<string>('ALL');
   const [selectedMonth, setSelectedMonth] = useState<number | 'ALL'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [cardSearchQuery, setCardSearchQuery] = useState<string>('');
+  const [selectedCardGerencia, setSelectedCardGerencia] = useState<string>('ALL');
   const [expandedTeams, setExpandedTeams] = useState<Record<string, boolean>>({});
   const [expandedGerencias, setExpandedGerencias] = useState<Record<string, boolean>>({});
 
@@ -594,7 +923,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
   };
 
   const [isSyncingEf, setIsSyncingEf] = useState<boolean>(false);
-  const [isExporting, setIsExporting] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error' | 'info';
     text: string;
@@ -602,7 +930,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
 
   const [overrides, setOverrides] = useState<Record<string, ManualOverride>>(() => {
     try {
-      const saved = localStorage.getItem(OVERRIDES_STORAGE_KEY);
+      const saved = localStorage.getItem(overridesStorageKey);
       if (saved) return JSON.parse(saved);
     } catch {
       // ignore
@@ -613,17 +941,13 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
   const persistOverrides = (next: Record<string, ManualOverride>) => {
     setOverrides(next);
     try {
-      localStorage.setItem(OVERRIDES_STORAGE_KEY, JSON.stringify(next));
+      localStorage.setItem(overridesStorageKey, JSON.stringify(next));
     } catch {
       // ignore
     }
   };
 
   const handleOverrideMember = (item: AssignedProcessItem, newMemberId: string) => {
-    // Enforce confidentiality rule: Nómina can ONLY be assigned to Daniel García Velázquez
-    if (item.isNominaConfidential) {
-      return;
-    }
     const next = {
       ...overrides,
       [item.id]: {
@@ -632,26 +956,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
       },
     };
     persistOverrides(next);
-  };
-
-  const handleOverrideMonth = (item: AssignedProcessItem, newMonth: number) => {
-    const next = {
-      ...overrides,
-      [item.id]: {
-        ...overrides[item.id],
-        deliveryMonth: newMonth,
-      },
-    };
-    persistOverrides(next);
-  };
-
-  const handleResetOverrides = () => {
-    persistOverrides({});
-    setFeedback({
-      type: 'info',
-      text: 'Se restableció la distribución equitativa automática y la programación mensual 2027.',
-    });
-    setTimeout(() => setFeedback(null), 4000);
   };
 
   const handleSyncEfFromGoogle = () => {
@@ -667,17 +971,25 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         try {
           const efRows = await fetchPlan2027EfData(
             accessToken,
-            spreadsheetId || DEFAULT_SPREADSHEET_ID
+            DEFAULT_SPREADSHEET_ID
           );
           if (efRows.length === 0) {
             throw new Error(
               'La pestaña "PLAN DE TRABAJO 2027 EF" no contiene filas válidas con las columnas esperadas.'
             );
           }
+          // Clear stale overrides so freshly synced RESPONSABLE DALI and FECHA INICIO PLAN take effect directly
+          persistOverrides({});
+          try {
+            localStorage.removeItem('liverpool_plan_2027_ep_overrides_v1');
+            localStorage.removeItem('liverpool_plan_2027_ef_overrides_v1');
+          } catch {
+            // ignore
+          }
           onUpdateRecords(efRows);
           setFeedback({
             type: 'success',
-            text: `Sincronización exitosa: ${efRows.length} procesos importados desde "PLAN DE TRABAJO 2027 EF".`,
+            text: 'Sincronización exitosa.',
           });
           setTimeout(() => setFeedback(null), 5000);
         } catch (err: any) {
@@ -701,40 +1013,52 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
     );
   };
 
-  const handleLocalExcelUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const buffer = await file.arrayBuffer();
-      const parsed = parsePlan2027EfExcelBuffer(buffer);
-      if (parsed.length === 0) {
-        setFeedback({
-          type: 'error',
-          text: 'No se detectaron filas válidas de "PLAN DE TRABAJO 2027 EF" en el archivo seleccionado.',
-        });
-        return;
+  // Scope source rows according to mode:
+  // - EP (Hoja 5): rows 1..122 (authoritative sourceRowNumber <= 122 or isSectionEp)
+  // - EF (Hoja 6): all valid non-empty rows from the entire sheet
+  const scopedSourceRecords = useMemo(() => {
+    if (!isEpMode) return records;
+    return records.filter((rec) => {
+      if (typeof rec.sourceRowNumber === 'number') return rec.sourceRowNumber <= 122;
+      if (typeof rec.isSectionEp === 'boolean') return rec.isSectionEp;
+      const idxMatch = rec.id.match(/(\d+)$/);
+      if (idxMatch) {
+        const rowNum = Number(idxMatch[1]) + 1;
+        return rowNum <= 122;
       }
-      onUpdateRecords(parsed);
-      setFeedback({
-        type: 'success',
-        text: `Archivo cargado: ${parsed.length} procesos importados desde "${file.name}".`,
-      });
-      setTimeout(() => setFeedback(null), 5000);
-    } catch (err: any) {
-      setFeedback({
-        type: 'error',
-        text: `Error leyendo archivo Excel: ${err?.message || 'Formato inválido.'}`,
-      });
-    } finally {
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  };
+      return true;
+    });
+  }, [records, isEpMode]);
+
+  const hasLegacyCachedRecords = useMemo(
+    () => records.length > 0 && !records.some((r) => typeof r.jefeEncargado === 'string'),
+    [records]
+  );
 
   // Full distributed plan (before UI filters)
   const assignedItems = useMemo(
-    () => buildWorkPlanDistribution(records, overrides),
-    [records, overrides]
+    () => buildWorkPlanDistribution(scopedSourceRecords, overrides),
+    [scopedSourceRecords, overrides]
   );
+
+  // Include both predefined members and any dynamic RESPONSABLE DALI names from the sheet
+  const allEffectiveMembers = useMemo(() => {
+    const map = new Map<string, TeamMemberConfig>();
+    TEAM_MEMBERS.forEach((m) => map.set(m.id, m));
+    assignedItems.forEach((it) => {
+      if (it.memberId && !map.has(it.memberId)) {
+        map.set(it.memberId, {
+          id: it.memberId,
+          name: it.memberName,
+          teamId: it.teamId,
+          role: it.memberRole === 'Becario' ? 'Becario' : 'Especialista',
+          maxPerMonth: it.memberRole === 'Becario' ? 1 : 2,
+          targetRangeLabel: 'Asignado en RESPONSABLE DALI',
+        });
+      }
+    });
+    return Array.from(map.values());
+  }, [assignedItems]);
 
   // Available Gerencias in dataset
   const allGerencias = useMemo(() => {
@@ -769,8 +1093,8 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         if (selectedMonth !== 'ALL' && i.deliveryMonth !== selectedMonth) return false;
         return true;
       });
-      const teamMembers = TEAM_MEMBERS.filter((m) => m.teamId === team.id);
-      const activeMembersCount = new Set(teamItems.map((i) => i.memberId)).size;
+      const teamMembers = allEffectiveMembers.filter((m) => m.teamId === team.id);
+      const activeMembersCount = new Set(teamItems.map((i) => i.memberId).filter(Boolean)).size;
       const horasActividad = teamItems.reduce((acc, r) => acc + r.horasMensualesActividadTotal, 0);
       const horasAutomatizadas = teamItems.reduce(
         (acc, r) => acc + r.horasMensualesAutomatizadasTotal,
@@ -791,7 +1115,10 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
       });
 
       const gerenciaBreakdown = Array.from(gerenciaMap.entries())
-        .sort(([a], [b]) => a.localeCompare(b, 'es'))
+        .sort(([, itemsA], [, itemsB]) => {
+          if (itemsB.length !== itemsA.length) return itemsB.length - itemsA.length;
+          return itemsA[0].gerencia.localeCompare(itemsB[0].gerencia, 'es');
+        })
         .map(([gerencia, items]) => {
           const sortedItems = items.slice().sort((a, b) => {
             if (a.deliveryMonth !== b.deliveryMonth) return a.deliveryMonth - b.deliveryMonth;
@@ -801,7 +1128,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
             gerencia,
             items: sortedItems,
             procesosCount: sortedItems.length,
-            activeMembersCount: new Set(sortedItems.map((i) => i.memberId)).size,
+            activeMembersCount: new Set(sortedItems.map((i) => i.memberId).filter(Boolean)).size,
             horasActividad: sortedItems.reduce((acc, r) => acc + r.horasMensualesActividadTotal, 0),
             horasAutomatizadas: sortedItems.reduce(
               (acc, r) => acc + r.horasMensualesAutomatizadasTotal,
@@ -824,15 +1151,18 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         gerenciaBreakdown,
       };
     });
-  }, [assignedItems, selectedMemberId, selectedGerencia, selectedMonth]);
+  }, [assignedItems, allEffectiveMembers, selectedMemberId, selectedGerencia, selectedMonth]);
 
   // Summary by Persona Encargada
   const memberSummaries = useMemo(() => {
-    return TEAM_MEMBERS.filter((m) => selectedTeam === 'ALL' || m.teamId === selectedTeam).map(
+    return allEffectiveMembers
+      .filter((m) => selectedTeam === 'ALL' || m.teamId === selectedTeam)
+      .map(
       (member) => {
         const items = assignedItems.filter((i) => {
           if (i.memberId !== member.id) return false;
           if (selectedGerencia !== 'ALL' && i.gerencia !== selectedGerencia) return false;
+          if (selectedMonth !== 'ALL' && i.deliveryMonth !== selectedMonth) return false;
           return true;
         });
 
@@ -876,7 +1206,107 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         };
       }
     );
-  }, [assignedItems, selectedTeam, selectedGerencia]);
+  }, [allEffectiveMembers, assignedItems, selectedTeam, selectedGerencia, selectedMonth]);
+
+  // Gerencia Cards data for Hoja 5 (Plan 2027 EP) styled like Hoja 4's "Automatización de Procesos Contables y Financieros"
+  const gerenciaCardsData = useMemo(() => {
+    const map = new Map<string, AssignedProcessItem[]>();
+    filteredItems.forEach((it) => {
+      const key = it.gerencia || 'Sin Gerencia';
+      const list = map.get(key) || [];
+      list.push(it);
+      map.set(key, list);
+    });
+
+    const totalScopeProcesos = Math.max(1, filteredItems.length);
+
+    const cards = Array.from(map.entries())
+      .map(([gerencia, items]) => {
+        const leaderCounts = new Map<string, number>();
+        items.forEach((it) => {
+          const team = TEAMS.find((t) => t.id === it.teamId);
+          const shortL = team?.shortLeader || it.teamLeader;
+          leaderCounts.set(shortL, (leaderCounts.get(shortL) || 0) + 1);
+        });
+        const responsablesList = Array.from(leaderCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .map(([name]) => name);
+
+        const macroMap = new Map<string, AssignedProcessItem[]>();
+        items.forEach((it) => {
+          const macro = it.procesoMacro || it.areaSubArea || 'General';
+          const list = macroMap.get(macro) || [];
+          list.push(it);
+          macroMap.set(macro, list);
+        });
+
+        const entregables = Array.from(macroMap.entries())
+          .map(([macro, macroItems]) => {
+            const sortedActs = macroItems
+              .slice()
+              .sort((a, b) => b.effortHours - a.effortHours || a.deliveryMonth - b.deliveryMonth);
+            const totalMacroHrs = sortedActs.reduce((acc, x) => acc + x.horasManualesTotal, 0);
+            return {
+              categoria: macro,
+              items: sortedActs,
+              totalHours: totalMacroHrs,
+            };
+          })
+          .sort((a, b) => b.items.length - a.items.length || b.totalHours - a.totalHours);
+
+        const horasActividad = items.reduce((acc, x) => acc + x.horasMensualesActividadTotal, 0);
+        const horasManuales = items.reduce((acc, x) => acc + x.horasManualesTotal, 0);
+        const horasAutomatizadas = items.reduce(
+          (acc, x) => acc + x.horasMensualesAutomatizadasTotal,
+          0
+        );
+        const miembrosAsignados = Array.from(
+          new Set(items.map((x) => x.memberName).filter(Boolean))
+        ).sort((a, b) => a.localeCompare(b, 'es'));
+
+        return {
+          gerencia,
+          responsablesList,
+          primaryResponsable: responsablesList[0] || 'Equipo',
+          procesosCount: items.length,
+          participacionPct: ((items.length / totalScopeProcesos) * 100).toFixed(1),
+          horasActividad,
+          horasManuales,
+          horasAutomatizadas,
+          miembrosAsignados,
+          entregables,
+          hasNomina: items.some((x) => x.isNominaConfidential),
+        };
+      })
+      .sort((a, b) => b.procesosCount - a.procesosCount || b.horasManuales - a.horasManuales);
+
+    return cards.map((card, idx) => ({
+      ...card,
+      numero: idx + 1,
+    }));
+  }, [filteredItems]);
+
+  const visibleGerenciaCards = useMemo(() => {
+    const q = cardSearchQuery.trim().toLowerCase();
+    return gerenciaCardsData.filter((g) => {
+      if (selectedCardGerencia !== 'ALL' && g.gerencia !== selectedCardGerencia) return false;
+      if (!q) return true;
+      const matchHeader =
+        g.gerencia.toLowerCase().includes(q) ||
+        g.responsablesList.join(' ').toLowerCase().includes(q) ||
+        g.miembrosAsignados.join(' ').toLowerCase().includes(q);
+      const matchDeliverables = g.entregables.some(
+        (e) =>
+          e.categoria.toLowerCase().includes(q) ||
+          e.items.some(
+            (it) =>
+              it.actividadProceso.toLowerCase().includes(q) ||
+              it.memberName.toLowerCase().includes(q)
+          )
+      );
+      return matchHeader || matchDeliverables;
+    });
+  }, [gerenciaCardsData, selectedCardGerencia, cardSearchQuery]);
 
   // Global KPIs for filtered scope
   const kpiStats = useMemo(() => {
@@ -889,7 +1319,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
     const horasManuales = filteredItems.reduce((acc, r) => acc + r.horasManualesTotal, 0);
     const nominaProcesos = filteredItems.filter((r) => r.isNominaConfidential).length;
     const gerenciasActivas = new Set(filteredItems.map((r) => r.gerencia)).size;
-    const personasActivas = new Set(filteredItems.map((r) => r.memberId)).size;
+    const personasActivas = new Set(filteredItems.map((r) => r.memberId).filter(Boolean)).size;
     const pctAuto = horasActividad > 0 ? (horasAutomatizadas / horasActividad) * 100 : 0;
 
     return {
@@ -920,256 +1350,19 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
     setSearchQuery('');
   };
 
-  const handleExportXlsx = async () => {
-    if (assignedItems.length === 0) return;
-    setIsExporting(true);
-    try {
-      const workbook = new ExcelJS.Workbook();
-      workbook.creator = 'Tablero Inventario de Procesos · Plan 2027 EF';
-
-      // Hoja 1: Resumen por Equipo y Persona Encargada
-      const wsResumen = workbook.addWorksheet('Resumen Equipos y Personas', {
-        views: [{ showGridLines: true }],
-      });
-      wsResumen.columns = [
-        { width: 32 },
-        { width: 32 },
-        { width: 20 },
-        { width: 16 },
-        { width: 20 },
-        { width: 20 },
-        { width: 20 },
-        { width: 14 },
-        { width: 42 },
-      ];
-
-      wsResumen.mergeCells('A1:I1');
-      const rTitle = wsResumen.getCell('A1');
-      rTitle.value = 'PLAN DE TRABAJO 2027 EF · RESUMEN POR EQUIPO Y PERSONA ENCARGADA';
-      rTitle.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
-      rTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
-      rTitle.alignment = { horizontal: 'center', vertical: 'middle' };
-      wsResumen.getRow(1).height = 30;
-
-      const teamHeaders = [
-        'Equipo / Líder',
-        'Gerencias Asignadas',
-        'Colaboradores',
-        'Procesos',
-        'Hrs Actividad Total',
-        'Hrs Automatizadas',
-        'Hrs Manuales Total',
-        'FTE Manual',
-        'Cobertura',
-      ];
-      teamHeaders.forEach((h, idx) => {
-        const cell = wsResumen.getCell(3, idx + 1);
-        cell.value = h;
-        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
-        cell.alignment = { horizontal: idx >= 2 && idx <= 7 ? 'center' : 'left', vertical: 'middle' };
-      });
-      wsResumen.getRow(3).height = 24;
-
-      teamSummaries.forEach((t, i) => {
-        const r = 4 + i;
-        wsResumen.getCell(r, 1).value = t.leader;
-        wsResumen.getCell(r, 2).value = t.gerenciasLabel;
-        wsResumen.getCell(r, 3).value = t.totalMembers;
-        wsResumen.getCell(r, 4).value = t.procesosCount;
-        wsResumen.getCell(r, 5).value = Number(t.horasActividad.toFixed(1));
-        wsResumen.getCell(r, 6).value = Number(t.horasAutomatizadas.toFixed(1));
-        wsResumen.getCell(r, 7).value = Number(t.horasManuales.toFixed(1));
-        wsResumen.getCell(r, 8).value = Number(t.fteManual.toFixed(2));
-        wsResumen.getCell(r, 9).value = t.gerenciasSet.join(', ');
-      });
-
-      // Tabla de Personas Encargadas
-      const pHeaderRow = 9;
-      const personHeaders = [
-        'Persona Encargada',
-        'Equipo',
-        'Rol / Meta Mensual',
-        'Procesos Asignados',
-        'Hrs Actividad Total',
-        'Hrs Manuales Total',
-        'Meses Activos',
-        'Máx Proc/Mes',
-        'Gerencias Asignadas',
-      ];
-      personHeaders.forEach((h, idx) => {
-        const cell = wsResumen.getCell(pHeaderRow, idx + 1);
-        cell.value = h;
-        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
-        cell.alignment = { horizontal: idx >= 3 && idx <= 7 ? 'center' : 'left', vertical: 'middle' };
-      });
-      wsResumen.getRow(pHeaderRow).height = 24;
-
-      memberSummaries.forEach((m, i) => {
-        const r = pHeaderRow + 1 + i;
-        wsResumen.getCell(r, 1).value = m.name;
-        wsResumen.getCell(r, 2).value = m.teamLeader;
-        wsResumen.getCell(r, 3).value = m.targetRangeLabel;
-        wsResumen.getCell(r, 4).value = m.procesosCount;
-        wsResumen.getCell(r, 5).value = Number(m.horasActividad.toFixed(1));
-        wsResumen.getCell(r, 6).value = Number(m.horasManuales.toFixed(1));
-        wsResumen.getCell(r, 7).value = m.activeMonths;
-        wsResumen.getCell(r, 8).value = m.maxInMonth;
-        wsResumen.getCell(r, 9).value = m.gerencias.join(', ');
-      });
-
-      // Hoja 2: Calendario Mensual 2027 (Procesos por Mes)
-      const wsCal = workbook.addWorksheet('Calendario 2027', {
-        views: [{ showGridLines: true }],
-      });
-      wsCal.columns = [
-        { width: 32 },
-        { width: 26 },
-        { width: 18 },
-        ...MONTHS_2027.map(() => ({ width: 13 })),
-        { width: 14 },
-      ];
-      const calHeaders = [
-        'Persona Encargada',
-        'Equipo',
-        'Rol',
-        ...MONTHS_2027.map((m) => `${m.short} 2027`),
-        'Total Proc.',
-      ];
-      calHeaders.forEach((h, idx) => {
-        const cell = wsCal.getCell(1, idx + 1);
-        cell.value = h;
-        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1D4ED8' } };
-        cell.alignment = { horizontal: idx >= 3 ? 'center' : 'left', vertical: 'middle' };
-      });
-      wsCal.getRow(1).height = 24;
-
-      memberSummaries.forEach((m, i) => {
-        const r = 2 + i;
-        wsCal.getCell(r, 1).value = m.name;
-        wsCal.getCell(r, 2).value = m.teamLeader;
-        wsCal.getCell(r, 3).value = m.role;
-        m.monthCounts.forEach((cnt, mIdx) => {
-          const c = wsCal.getCell(r, 4 + mIdx);
-          c.value = cnt;
-          c.alignment = { horizontal: 'center' };
-        });
-        const totC = wsCal.getCell(r, 16);
-        totC.value = m.procesosCount;
-        totC.font = { bold: true };
-        totC.alignment = { horizontal: 'center' };
-      });
-
-      // Hoja 3: Detalle Completo (Plan de Trabajo 2027 EF)
-      const wsDet = workbook.addWorksheet('Plan de Trabajo 2027 EF', {
-        views: [{ showGridLines: true }],
-      });
-      const detHeaders = [
-        'Mes de Entrega 2027',
-        'Equipo Líder',
-        'Persona Encargada',
-        'Rol',
-        'GERENCIA',
-        'ÁREA / SUBÁREA',
-        'TIPO DE PROCESO',
-        'PROCESO MACRO',
-        'ACTIVIDAD / PROCESO',
-        'FRECUENCIA',
-        'PUESTO',
-        'REPONSABLE FUNCIONAL',
-        '¿DIGITALIZADO?',
-        '¿ES AUTOMATIZABLE?',
-        'HERRAMIENTA',
-        '% AUTOMATIZADO',
-        'Horas Mensuales Actividad (Total)',
-        'Horas Mensuales Automatizadas (Total)',
-        'Horas manuales (Total)',
-      ];
-      wsDet.columns = detHeaders.map((_, idx) => ({
-        width: idx === 8 || idx === 7 ? 36 : idx <= 2 ? 26 : 18,
-      }));
-      detHeaders.forEach((h, idx) => {
-        const cell = wsDet.getCell(1, idx + 1);
-        cell.value = h;
-        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
-      });
-      wsDet.getRow(1).height = 24;
-
-      filteredItems.forEach((it, idx) => {
-        const r = 2 + idx;
-        const vals = [
-          it.deliveryMonthLabel,
-          it.teamLeader,
-          it.memberName,
-          it.memberRole,
-          it.gerencia,
-          it.areaSubArea,
-          it.tipoProceso,
-          it.procesoMacro,
-          it.actividadProceso,
-          it.frecuencia,
-          it.puesto,
-          it.responsableFuncional,
-          it.digitalizado,
-          it.esAutomatizable,
-          it.herramienta,
-          it.porcentajeAutomatizado,
-          it.horasMensualesActividadTotal,
-          it.horasMensualesAutomatizadasTotal,
-          it.horasManualesTotal,
-        ];
-        vals.forEach((v, cIdx) => {
-          wsDet.getCell(r, cIdx + 1).value = v;
-        });
-      });
-
-      const buffer = await workbook.xlsx.writeBuffer();
-      const blob = new Blob([buffer], {
-        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Plan_Trabajo_2027_EF_${
-        selectedMemberId !== 'ALL'
-          ? selectedMemberId
-          : selectedTeam !== 'ALL'
-          ? selectedTeam
-          : 'Consolidado'
-      }.xlsx`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      console.error('Error exportando Plan 2027 EF:', err);
-      setFeedback({ type: 'error', text: 'No se pudo generar el archivo Excel.' });
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       {/* Header & Source Controls */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-xs">
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-medium">
-            <span>Origen: Pestaña &ldquo;PLAN DE TRABAJO 2027 EF&rdquo;</span>
-            <span aria-hidden="true">·</span>
-            <span>Distribución equitativa por equipo y entrega mensual 2027</span>
-            <span aria-hidden="true">·</span>
-            <span className="text-emerald-800 font-semibold">
-              Nómina confidencial exclusiva de Daniel García Velázquez
-            </span>
-          </div>
+      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-3.5 shadow-xs">
+        <div className="min-w-0">
           <h1 className="text-xl md:text-2xl font-bold text-slate-900 tracking-tight">
-            Hoja 5 · Plan de Trabajo 2027 EF (Distribución por Equipos)
+            {isEpMode
+              ? 'Hoja 5 · Plan 2027 EP (Resumen por Equipo y Cuadros por Gerencia)'
+              : 'Hoja 6 · Plan 2027 EF (Resumen por Equipo y Plan Detallado)'}
           </h1>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={handleSyncEfFromGoogle}
@@ -1178,43 +1371,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncingEf ? 'animate-spin' : ''}`} />
             <span>{isSyncingEf ? 'Leyendo Google Sheets...' : 'Sincronizar Hoja 2027 EF'}</span>
-          </button>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".xlsx,.xls"
-            onChange={handleLocalExcelUpload}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Upload className="w-3.5 h-3.5 text-slate-600" />
-            <span>Cargar .xlsx local</span>
-          </button>
-
-          {Object.keys(overrides).length > 0 && (
-            <button
-              type="button"
-              onClick={handleResetOverrides}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Restablecer auto-asignación</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={handleExportXlsx}
-            disabled={isExporting || assignedItems.length === 0}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-950 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
-            <span>{isExporting ? 'Exportando...' : 'Exportar Plan 2027 EF (.xlsx)'}</span>
           </button>
         </div>
       </div>
@@ -1250,8 +1406,29 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
         </div>
       )}
 
-      {/* Empty State when PLAN DE TRABAJO 2027 EF hasn't been synced yet */}
-      {records.length === 0 ? (
+      {/* Legacy Cache Notice (records synced before merged-cell & row-number fix) */}
+      {hasLegacyCachedRecords && (
+        <div className="rounded-lg p-3 text-xs flex flex-wrap items-center justify-between gap-3 border bg-amber-50 border-amber-200 text-amber-950">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span className="font-medium">
+              Tienes datos en caché de una sincronización anterior. Haz clic en{' '}
+              <strong>Sincronizar Hoja 2027 EF</strong> para volver a leer todas las gerencias, celdas combinadas y el corte exacto de filas 1–122 vs 125+.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleSyncEfFromGoogle}
+            disabled={isSyncingEf}
+            className="px-3 py-1.5 text-xs font-bold text-white bg-amber-700 hover:bg-amber-800 rounded-md cursor-pointer shrink-0"
+          >
+            Re-sincronizar ahora
+          </button>
+        </div>
+      )}
+
+      {/* Empty State */}
+      {scopedSourceRecords.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-4">
           <div className="mx-auto w-12 h-12 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-700">
             <FileSpreadsheet className="w-6 h-6" />
@@ -1262,9 +1439,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
             </h2>
             <p className="text-xs text-slate-600 leading-relaxed">
               Sincroniza directamente con la pestaña <strong>PLAN DE TRABAJO 2027 EF</strong> de
-              Google Sheets o sube un libro <strong>.xlsx</strong> que contenga esa pestaña para
-              distribuir automáticamente los procesos entre los 3 equipos, calcular sus horas y
-              programar el mes de entrega 2027.
+              Google Sheets para cargar los procesos y sus responsables asignados.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
@@ -1277,14 +1452,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
               <RefreshCw className={`w-4 h-4 ${isSyncingEf ? 'animate-spin' : ''}`} />
               <span>Sincronizar PLAN DE TRABAJO 2027 EF</span>
             </button>
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-2 px-4 py-2.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors cursor-pointer"
-            >
-              <Upload className="w-4 h-4" />
-              <span>Subir Excel (.xlsx)</span>
-            </button>
           </div>
         </div>
       ) : (
@@ -1294,7 +1461,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
             <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Procesos Plan 2027 EF
+                  Procesos Plan 2027 {isEpMode ? 'EP' : 'EF'}
                 </span>
                 <ListChecks className="w-4 h-4 text-blue-600" />
               </div>
@@ -1345,9 +1512,6 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                   {formatHours(kpiStats.horasManuales)}
                   <span className="text-sm font-bold text-slate-500 ml-1">h</span>
                 </span>
-                <span className="text-xs font-semibold text-amber-800 font-mono tabular-nums">
-                  {formatThousands(kpiStats.fteManual, 1)} FTE
-                </span>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500">
                 Capacidad manual objetivo a automatizar en 2027
@@ -1357,7 +1521,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
             <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Control Confidencial Nómina
+                  Asignaciones Exclusivas
                 </span>
                 <Lock className="w-4 h-4 text-emerald-700" />
               </div>
@@ -1366,11 +1530,8 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                   {formatThousands(kpiStats.nominaProcesos)}
                 </span>
                 <span className="text-xs font-semibold text-emerald-800">
-                  100% Daniel García V.
+                  Nómina → Daniel G.
                 </span>
-              </div>
-              <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500">
-                Becarios: 1 proc/mes · Especialistas: 1–2 proc/mes
               </div>
             </div>
           </div>
@@ -1398,32 +1559,34 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
               {/* Filtro Persona Encargada */}
               <div className="flex flex-col gap-1">
                 <label
-                  htmlFor="efPersonaSelect"
+                  htmlFor={`personaSelect-${mode}`}
                   className="text-[11px] font-bold text-slate-600 uppercase tracking-wide"
                 >
                   Persona Encargada
                 </label>
                 <select
-                  id="efPersonaSelect"
+                  id={`personaSelect-${mode}`}
                   value={selectedMemberId}
                   onChange={(e) => {
                     const val = e.target.value;
                     setSelectedMemberId(val);
                     if (val !== 'ALL') {
-                      const mem = TEAM_MEMBERS.find((m) => m.id === val);
+                      const mem = allEffectiveMembers.find((m) => m.id === val);
                       if (mem) setSelectedTeam(mem.teamId);
                     }
                   }}
                   className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
                 >
-                  <option value="ALL">Todas las personas ({TEAM_MEMBERS.length})</option>
+                  <option value="ALL">Todas las personas ({allEffectiveMembers.length})</option>
                   {TEAMS.map((t) => (
                     <optgroup key={t.id} label={t.title}>
-                      {TEAM_MEMBERS.filter((m) => m.teamId === t.id).map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.name} ({m.role})
-                        </option>
-                      ))}
+                      {allEffectiveMembers
+                        .filter((m) => m.teamId === t.id)
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.role})
+                          </option>
+                        ))}
                     </optgroup>
                   ))}
                 </select>
@@ -1432,13 +1595,13 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
               {/* Filtro Equipo */}
               <div className="flex flex-col gap-1">
                 <label
-                  htmlFor="efTeamSelect"
+                  htmlFor={`teamSelect-${mode}`}
                   className="text-[11px] font-bold text-slate-600 uppercase tracking-wide"
                 >
                   Equipo
                 </label>
                 <select
-                  id="efTeamSelect"
+                  id={`teamSelect-${mode}`}
                   value={selectedTeam}
                   onChange={(e) => {
                     setSelectedTeam(e.target.value as 'ALL' | TeamId);
@@ -1458,13 +1621,13 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
               {/* Filtro Gerencia */}
               <div className="flex flex-col gap-1">
                 <label
-                  htmlFor="efGerenciaSelect"
+                  htmlFor={`gerenciaSelect-${mode}`}
                   className="text-[11px] font-bold text-slate-600 uppercase tracking-wide"
                 >
                   Gerencia
                 </label>
                 <select
-                  id="efGerenciaSelect"
+                  id={`gerenciaSelect-${mode}`}
                   value={selectedGerencia}
                   onChange={(e) => setSelectedGerencia(e.target.value)}
                   className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
@@ -1481,13 +1644,13 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
               {/* Filtro Mes de Entrega */}
               <div className="flex flex-col gap-1">
                 <label
-                  htmlFor="efMonthSelect"
+                  htmlFor={`monthSelect-${mode}`}
                   className="text-[11px] font-bold text-slate-600 uppercase tracking-wide"
                 >
                   Mes de Entrega 2027
                 </label>
                 <select
-                  id="efMonthSelect"
+                  id={`monthSelect-${mode}`}
                   value={selectedMonth}
                   onChange={(e) =>
                     setSelectedMonth(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value))
@@ -1506,7 +1669,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
               {/* Buscador */}
               <div className="flex flex-col gap-1">
                 <label
-                  htmlFor="efSearchInput"
+                  htmlFor={`searchInput-${mode}`}
                   className="text-[11px] font-bold text-slate-600 uppercase tracking-wide"
                 >
                   Buscar actividad / macro
@@ -1514,7 +1677,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
-                    id="efSearchInput"
+                    id={`searchInput-${mode}`}
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
@@ -1526,7 +1689,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
             </div>
           </div>
 
-          {/* Section 1: Resumen por Equipo de Actividades y Horas */}
+          {/* Section 1: Resumen por Equipo de Actividades y Horas (with 2-level drill-down) */}
           <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/70">
               <div className="flex items-center gap-2.5">
@@ -1543,7 +1706,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
               {selectedMemberId !== 'ALL' && (
                 <div className="text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 px-3 py-1 rounded-md">
                   Filtrado por:{' '}
-                  {TEAM_MEMBERS.find((m) => m.id === selectedMemberId)?.name}
+                  {allEffectiveMembers.find((m) => m.id === selectedMemberId)?.name}
                 </div>
               )}
             </div>
@@ -1584,7 +1747,11 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                             </div>
                           </td>
                           <td className="py-3.5 px-4 text-slate-600 max-w-md">
-                            <div className="font-medium text-slate-700">{team.gerenciasLabel}</div>
+                            <div className="font-medium text-slate-700">
+                              {team.gerenciasSet.length > 0
+                                ? team.gerenciasSet.join(' · ')
+                                : 'Sin gerencias asignadas'}
+                            </div>
                           </td>
                           <td className="py-3.5 px-4 text-center font-mono tabular-nums font-semibold text-slate-700">
                             {team.activeMembersCount} / {team.totalMembers}
@@ -1701,12 +1868,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                                                                 {act.procesoMacro}
                                                               </td>
                                                               <td className="py-1.5 px-2.5 text-slate-800 font-medium whitespace-nowrap">
-                                                                <span className="inline-flex items-center gap-1">
-                                                                  {act.isNominaConfidential && (
-                                                                    <Lock className="w-3 h-3 text-emerald-700 shrink-0" />
-                                                                  )}
-                                                                  {act.memberName}
-                                                                </span>
+                                                                <span>{act.memberName}</span>
                                                               </td>
                                                               <td className="py-1.5 px-2.5 text-blue-800 font-semibold whitespace-nowrap">
                                                                 {act.deliveryMonthLabel}
@@ -1747,7 +1909,7 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                       Total Consolidado ({selectedMemberId === 'ALL' ? 'Todos los colaboradores' : 'Persona seleccionada'})
                     </td>
                     <td className="py-3 px-4 text-center font-mono tabular-nums">
-                      {teamSummaries.reduce((a, b) => a + b.activeMembersCount, 0)} / {TEAM_MEMBERS.length}
+                      {teamSummaries.reduce((a, b) => a + b.activeMembersCount, 0)} / {allEffectiveMembers.length}
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums">
                       {formatThousands(teamSummaries.reduce((a, b) => a + b.procesosCount, 0))}
@@ -1766,201 +1928,332 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
               </table>
             </div>
 
-            {/* Desglose por Persona Encargada (click to filter) */}
-            <div className="border-t border-slate-200">
-              <div className="px-5 py-3 bg-slate-50/60 border-b border-slate-200 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
-                  <UserCheck className="w-4 h-4 text-indigo-600" />
-                  <span>
-                    Carga Equitativa por Persona Encargada (haz clic en una fila para filtrar el plan)
+            {/* Desglose por Persona Encargada (solo Hoja 6, click to filter) */}
+            {!isEpMode && (
+              <div className="border-t border-slate-200">
+                <div className="px-5 py-3 bg-slate-50/60 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                    <UserCheck className="w-4 h-4 text-indigo-600" />
+                    <span>
+                      Carga por Persona (haz clic en una fila para filtrar el plan)
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    {memberSummaries.length} colaboradores visibles
                   </span>
                 </div>
-                <span className="text-[11px] text-slate-500">
-                  {memberSummaries.length} colaboradores visibles
-                </span>
-              </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                      <th className="py-2.5 px-4">Persona Encargada</th>
-                      <th className="py-2.5 px-4">Equipo</th>
-                      <th className="py-2.5 px-4">Rol y Meta</th>
-                      <th className="py-2.5 px-4 text-right">Procesos</th>
-                      <th className="py-2.5 px-4 text-center">Máx / Mes</th>
-                      <th className="py-2.5 px-4 text-right">Hrs Actividad</th>
-                      <th className="py-2.5 px-4 text-right">Hrs Manuales</th>
-                      <th className="py-2.5 px-4">Gerencias Asignadas</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {memberSummaries.map((m) => {
-                      const isSelected = selectedMemberId === m.id;
-                      return (
-                        <tr
-                          key={m.id}
-                          onClick={() =>
-                            setSelectedMemberId((prev) => (prev === m.id ? 'ALL' : m.id))
-                          }
-                          className={`cursor-pointer transition-colors ${
-                            isSelected ? 'bg-blue-50/90' : 'hover:bg-slate-50'
-                          }`}
-                        >
-                          <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">
-                            <div className="flex items-center gap-2">
-                              <span>{m.name}</span>
-                              {m.isNominaExclusive && (
-                                <span
-                                  className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800"
-                                  title="Exclusivo para Nómina (confidencial)"
-                                >
-                                  <Lock className="w-3 h-3" />
-                                  Nómina ({m.nominaCount})
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-2.5 px-4 text-slate-700 whitespace-nowrap">
-                            {m.teamLeader}
-                          </td>
-                          <td className="py-2.5 px-4 text-slate-600 whitespace-nowrap">
-                            {m.role} · {m.role === 'Becario' ? '1 proc/mes' : '1–2 proc/mes'}
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
-                            {formatThousands(m.procesosCount)}
-                          </td>
-                          <td className="py-2.5 px-4 text-center font-mono tabular-nums font-semibold">
-                            <span
-                              className={
-                                (m.role === 'Becario' && m.maxInMonth > 1) ||
-                                (m.role === 'Especialista' && m.maxInMonth > 2)
-                                  ? 'text-amber-700 font-bold'
-                                  : 'text-emerald-700 font-bold'
-                              }
-                            >
-                              {m.maxInMonth}
-                            </span>
-                            <span className="text-slate-400"> / {m.maxPerMonth}</span>
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800">
-                            {formatHours(m.horasActividad)} h
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-amber-800">
-                            {formatHours(m.horasManuales)} h
-                          </td>
-                          <td className="py-2.5 px-4 text-slate-600 text-[11px] max-w-xs truncate">
-                            {m.gerencias.join(' · ') || '—'}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </section>
-
-          {/* Section 2: Catálogo Detallado de Procesos Asignados (16 columnas + Mes de Entrega + Responsable) */}
-          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/70">
-              <div className="flex items-center gap-2.5">
-                <Building2 className="w-4 h-4 text-blue-600" />
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">
-                    Plan Detallado de Entregas 2027 EF ({formatThousands(filteredItems.length)} procesos)
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    Incluye mes de entrega 2027, persona encargada (editable respetando confidencialidad de Nómina) y todas las columnas de la hoja EF
-                  </p>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                        <th className="py-2.5 px-4">Persona Encargada</th>
+                        <th className="py-2.5 px-4">Equipo</th>
+                        <th className="py-2.5 px-4">Rol</th>
+                        <th className="py-2.5 px-4 text-right">Procesos</th>
+                        <th className="py-2.5 px-4 text-right">Hrs Actividad</th>
+                        <th className="py-2.5 px-4 text-right">Hrs Manuales</th>
+                        <th className="py-2.5 px-4">Gerencias Asignadas</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {memberSummaries.map((m) => {
+                        const isSelected = selectedMemberId === m.id;
+                        return (
+                          <tr
+                            key={m.id}
+                            onClick={() =>
+                              setSelectedMemberId((prev) => (prev === m.id ? 'ALL' : m.id))
+                            }
+                            className={`cursor-pointer transition-colors ${
+                              isSelected ? 'bg-blue-50/90' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">
+                              <div className="flex items-center gap-2">
+                                <span>{m.name}</span>
+                                {m.isNominaExclusive && (
+                                  <span
+                                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800"
+                                    title="Exclusivo para Nómina (confidencial)"
+                                  >
+                                    <Lock className="w-3 h-3" />
+                                    Nómina ({m.nominaCount})
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-4 text-slate-700 whitespace-nowrap">
+                              {m.teamLeader}
+                            </td>
+                            <td className="py-2.5 px-4 text-slate-600 whitespace-nowrap">
+                              {m.role}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
+                              {formatThousands(m.procesosCount)}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-800">
+                              {formatHours(m.horasActividad)} h
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-amber-800">
+                              {formatHours(m.horasManuales)} h
+                            </td>
+                            <td className="py-2.5 px-4 text-slate-600 text-[11px] max-w-xs truncate">
+                              {m.gerencias.join(' · ') || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </div>
-              <div className="flex items-center gap-1.5 text-[11px] text-emerald-800 font-medium">
-                <ShieldAlert className="w-3.5 h-3.5 text-emerald-700" />
-                <span>Nómina bloqueada exclusivamente a Daniel García Velázquez</span>
-              </div>
-            </div>
+            )}
+          </section>
 
-            {filteredItems.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500 space-y-2">
-                <p className="font-semibold text-slate-700">
-                  No hay procesos que coincidan con los filtros seleccionados.
-                </p>
+          {/* Bottom Section:
+              - Hoja 5 (EP): Hoja 4-style "AUTOMATIZACIÓN DE PROCESOS CONTABLES Y FINANCIEROS 2027" Gerencia Cards
+              - Hoja 6 (EF): Full detailed table with editable Month & Person
+          */}
+          {isEpMode ? (
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-5">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-4">
+                <div>
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-blue-700 mb-1">
+                    <ListChecks className="w-4 h-4" />
+                    <span>¿Qué se hará? · Resumen Ejecutivo por Gerencia (Filas 1–122)</span>
+                  </div>
+                  <h2 className="text-xl font-extrabold text-slate-900">
+                    AUTOMATIZACIÓN DE PROCESOS CONTABLES Y FINANCIEROS 2027
+                  </h2>
+                </div>
+
+                {/* Buscador interno de cuadros */}
+                <div className="relative w-full lg:w-80">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={cardSearchQuery}
+                    onChange={(e) => setCardSearchQuery(e.target.value)}
+                    placeholder="Buscar gerencia, macro o actividad..."
+                    className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-900"
+                  />
+                </div>
+              </div>
+
+              {/* Filtros rápidos por gerencia */}
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={handleClearFilters}
-                  className="text-blue-700 font-semibold hover:underline cursor-pointer"
+                  onClick={() => setSelectedCardGerencia('ALL')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer border ${
+                    selectedCardGerencia === 'ALL'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
                 >
-                  Restablecer filtros
+                  Todas las Gerencias ({gerenciaCardsData.length})
                 </button>
+                {gerenciaCardsData.map((g) => (
+                  <button
+                    key={g.gerencia}
+                    type="button"
+                    onClick={() =>
+                      setSelectedCardGerencia(
+                        selectedCardGerencia === g.gerencia ? 'ALL' : g.gerencia
+                      )
+                    }
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer border ${
+                      selectedCardGerencia === g.gerencia
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {g.numero}. {g.gerencia}
+                  </button>
+                ))}
               </div>
-            ) : (
-              <div className="overflow-x-auto max-h-[680px]">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead className="sticky top-0 z-20 bg-slate-900 text-white text-[11px] font-bold uppercase tracking-wider">
-                    <tr>
-                      <th className="py-3 px-3">#</th>
-                      <th className="py-3 px-3 min-w-[140px]">Mes Entrega 2027</th>
-                      <th className="py-3 px-3 min-w-[230px]">Persona Encargada</th>
-                      <th className="py-3 px-3 min-w-[190px]">Equipo</th>
-                      <th className="py-3 px-3 min-w-[180px]">GERENCIA</th>
-                      <th className="py-3 px-3 min-w-[160px]">ÁREA / SUBÁREA</th>
-                      <th className="py-3 px-3 min-w-[120px]">TIPO DE PROCESO</th>
-                      <th className="py-3 px-3 min-w-[180px]">PROCESO MACRO</th>
-                      <th className="py-3 px-3 min-w-[240px]">ACTIVIDAD / PROCESO</th>
-                      <th className="py-3 px-3 min-w-[110px]">FRECUENCIA</th>
-                      <th className="py-3 px-3 min-w-[140px]">PUESTO</th>
-                      <th className="py-3 px-3 min-w-[170px]">REPONSABLE FUNCIONAL</th>
-                      <th className="py-3 px-3 text-center">¿DIGITALIZADO?</th>
-                      <th className="py-3 px-3 text-center">¿ES AUTOMATIZABLE?</th>
-                      <th className="py-3 px-3 min-w-[130px]">HERRAMIENTA</th>
-                      <th className="py-3 px-3 text-right">% AUTO</th>
-                      <th className="py-3 px-3 text-right">Hrs Actividad (Tot)</th>
-                      <th className="py-3 px-3 text-right">Hrs Auto (Tot)</th>
-                      <th className="py-3 px-3 text-right">Hrs Manuales (Tot)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {filteredItems.map((item, idx) => {
-                      const eligibleTeamMembers = TEAM_MEMBERS.filter(
-                        (m) => m.teamId === item.teamId
-                      );
-                      return (
-                        <tr
-                          key={item.id}
-                          className={`hover:bg-slate-50 ${
-                            item.isNominaConfidential ? 'bg-emerald-50/30' : ''
-                          }`}
-                        >
-                          <td className="py-2.5 px-3 font-mono tabular-nums text-slate-400">
-                            {idx + 1}
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <select
-                              aria-label={`Mes de entrega para ${item.actividadProceso}`}
-                              value={item.deliveryMonth}
-                              onChange={(e) =>
-                                handleOverrideMonth(item, Number(e.target.value))
-                              }
-                              className="px-2 py-1 text-xs font-semibold bg-blue-50 text-blue-900 border border-blue-200 rounded cursor-pointer focus:outline-none focus:ring-1 focus:ring-blue-500"
-                            >
-                              {MONTHS_2027.map((mo) => (
-                                <option key={mo.index} value={mo.index}>
-                                  {mo.label}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="py-2.5 px-3">
-                            {item.isNominaConfidential ? (
-                              <div
-                                className="flex items-center gap-1.5 text-xs font-bold text-emerald-900"
-                                title="Confidencial Nómina: asignado exclusivamente a Daniel García Velázquez"
-                              >
-                                <Lock className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                                <span>{item.memberName}</span>
+
+              {/* Grid de tarjetas por Gerencia */}
+              <div
+                className={`grid gap-4 ${
+                  visibleGerenciaCards.length === 1
+                    ? 'grid-cols-1'
+                    : 'grid-cols-1 lg:grid-cols-2'
+                }`}
+              >
+                {visibleGerenciaCards.map((g) => {
+                  const isHighlighted = selectedCardGerencia === g.gerencia;
+                  return (
+                    <div
+                      key={g.gerencia}
+                      className={`rounded-xl border p-5 flex flex-col justify-between transition-all ${
+                        isHighlighted
+                          ? 'bg-blue-50/30 border-blue-400 ring-2 ring-blue-500/20 shadow-xs'
+                          : 'bg-slate-50/60 border-slate-200 hover:border-blue-300'
+                      }`}
+                    >
+                      <div className="space-y-4">
+                        {/* Cabecera de Gerencia */}
+                        <div className="flex items-start justify-between gap-3 border-b border-slate-200/80 pb-3">
+                          <div className="flex items-start gap-3">
+                            <div className="w-8 h-8 rounded-lg flex items-center justify-center font-mono font-black text-sm shrink-0 bg-blue-600 text-white">
+                              {g.numero}
+                            </div>
+                            <div>
+                              <h3 className="font-extrabold text-slate-900 text-sm leading-snug">
+                                {g.gerencia}
+                              </h3>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1 text-[11px] text-slate-600">
+                                <span className="font-bold text-slate-800 inline-flex items-center gap-1">
+                                  <UserCheck className="w-3 h-3 text-blue-600" />
+                                  {g.responsablesList.join(' / ')}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono font-bold text-blue-700 tabular-nums">
+                                  {g.procesosCount} procesos ({g.participacionPct}%)
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums text-slate-700">
+                                  {formatHours(g.horasActividad)} h act ·{' '}
+                                  <strong className="text-amber-800">
+                                    {formatHours(g.horasManuales)} h manuales
+                                  </strong>
+                                </span>
                               </div>
-                            ) : (
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Lista de Procesos / Entregables agrupados por Proceso Macro */}
+                        <ul className="space-y-2.5">
+                          {g.entregables.map((ent) => (
+                            <li key={ent.categoria} className="flex items-start gap-2.5 text-xs leading-relaxed">
+                              <span className="w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 bg-blue-600" />
+                              <div className="text-slate-700">
+                                <strong className="text-slate-900 font-bold">
+                                  {ent.categoria}:
+                                </strong>{' '}
+                                <span>
+                                  {ent.items.map((it, idx) => (
+                                    <React.Fragment key={it.id}>
+                                      {idx > 0 && ', '}
+                                      <span>{it.actividadProceso}</span>
+                                    </React.Fragment>
+                                  ))}
+                                </span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      {/* Pie de tarjeta con colaboradores asignados */}
+                      <div className="mt-4 pt-3 border-t border-slate-200/70 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                        <span className="truncate">
+                          <strong className="text-slate-700">Equipo asignado:</strong>{' '}
+                          {g.miembrosAsignados.join(', ')}
+                        </span>
+                        {g.hasNomina && (
+                          <span className="inline-flex items-center gap-1 text-emerald-800 font-semibold shrink-0">
+                            <Lock className="w-3 h-3" />
+                            Confidencial
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {visibleGerenciaCards.length === 0 && (
+                <div className="text-center py-10 text-slate-500 text-sm">
+                  No se encontraron coincidencias para &ldquo;{cardSearchQuery}&rdquo;.
+                </div>
+              )}
+            </section>
+          ) : (
+            /* Section 2 (Hoja 6 EF): Catálogo Detallado de Procesos Asignados */
+            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/70">
+                <div className="flex items-center gap-2.5">
+                  <Building2 className="w-4 h-4 text-blue-600" />
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Plan Detallado de Entregas 2027 EF ({formatThousands(filteredItems.length)} procesos)
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Incluye persona encargada (columna RESPONSABLE DALI) y detalle completo de la hoja EF
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {filteredItems.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500 space-y-2">
+                  <p className="font-semibold text-slate-700">
+                    No hay procesos que coincidan con los filtros seleccionados.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleClearFilters}
+                    className="text-blue-700 font-semibold hover:underline cursor-pointer"
+                  >
+                    Restablecer filtros
+                  </button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-[680px]">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 z-20 bg-slate-900 text-white text-[11px] font-bold uppercase tracking-wider">
+                      <tr>
+                        <th className="py-3 px-3">#</th>
+                        <th className="py-3 px-3 min-w-[125px]">FECHA INICIO PLAN</th>
+                        <th className="py-3 px-3 min-w-[125px]">FECHA FIN PLAN</th>
+                        <th className="py-3 px-3 min-w-[230px]">Persona Encargada</th>
+                        <th className="py-3 px-3 min-w-[190px]">Equipo</th>
+                        <th className="py-3 px-3 min-w-[180px]">GERENCIA</th>
+                        <th className="py-3 px-3 min-w-[160px]">ÁREA / SUBÁREA</th>
+                        <th className="py-3 px-3 min-w-[120px]">TIPO DE PROCESO</th>
+                        <th className="py-3 px-3 min-w-[180px]">PROCESO MACRO</th>
+                        <th className="py-3 px-3 min-w-[240px]">ACTIVIDAD / PROCESO</th>
+                        <th className="py-3 px-3 min-w-[110px]">FRECUENCIA</th>
+                        <th className="py-3 px-3 min-w-[140px]">PUESTO</th>
+                        <th className="py-3 px-3 min-w-[170px]">REPONSABLE FUNCIONAL</th>
+                        <th className="py-3 px-3 text-center">¿DIGITALIZADO?</th>
+                        <th className="py-3 px-3 text-center">¿ES AUTOMATIZABLE?</th>
+                        <th className="py-3 px-3 min-w-[130px]">HERRAMIENTA</th>
+                        <th className="py-3 px-3 text-right">% AUTO</th>
+                        <th className="py-3 px-3 text-right">Hrs Actividad (Tot)</th>
+                        <th className="py-3 px-3 text-right">Hrs Auto (Tot)</th>
+                        <th className="py-3 px-3 text-right">Hrs Manuales (Tot)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredItems.map((item, idx) => {
+                        const eligibleTeamMembers = allEffectiveMembers.filter(
+                          (m) => m.teamId === item.teamId
+                        );
+                        const assignedMemberObj = item.memberId
+                          ? allEffectiveMembers.find((m) => m.id === item.memberId)
+                          : undefined;
+                        const selectOptions =
+                          assignedMemberObj &&
+                          !eligibleTeamMembers.some((m) => m.id === assignedMemberObj.id)
+                            ? [assignedMemberObj, ...eligibleTeamMembers]
+                            : eligibleTeamMembers;
+                        return (
+                          <tr key={item.id} className="hover:bg-slate-50">
+                            <td className="py-2.5 px-3 font-mono tabular-nums text-slate-400">
+                              {idx + 1}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                              {item.fechaInicioPlan || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                              {item.fechaFinPlan || '—'}
+                            </td>
+                            <td className="py-2.5 px-3">
                               <select
                                 aria-label={`Persona encargada para ${item.actividadProceso}`}
                                 value={item.memberId}
@@ -1969,74 +2262,75 @@ export const PlanTrabajo2027EfSheet: React.FC<PlanTrabajo2027EfSheetProps> = ({
                                 }
                                 className="w-full px-2 py-1 text-xs font-semibold bg-white text-slate-900 border border-slate-200 rounded cursor-pointer focus:outline-none focus:ring-1 focus:ring-blue-500"
                               >
-                                {eligibleTeamMembers.map((tm) => (
+                                <option value=""></option>
+                                {selectOptions.map((tm) => (
                                   <option key={tm.id} value={tm.id}>
                                     {tm.name} ({tm.role})
                                   </option>
                                 ))}
                               </select>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
-                            {item.teamLeader}
-                          </td>
-                          <td className="py-2.5 px-3 font-semibold text-slate-900">
-                            {item.gerencia}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-600">{item.areaSubArea}</td>
-                          <td className="py-2.5 px-3 text-slate-600">{item.tipoProceso}</td>
-                          <td className="py-2.5 px-3 text-slate-700 font-medium">
-                            {item.procesoMacro}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-900 font-semibold">
-                            {item.actividadProceso}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-600">{item.frecuencia}</td>
-                          <td className="py-2.5 px-3 text-slate-600">{item.puesto}</td>
-                          <td className="py-2.5 px-3 text-slate-700">
-                            {item.responsableFuncional}
-                          </td>
-                          <td className="py-2.5 px-3 text-center font-semibold">
-                            <span
-                              className={
-                                item.digitalizado === 'Sí' ? 'text-blue-700' : 'text-slate-500'
-                              }
-                            >
-                              {item.digitalizado}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-center font-semibold">
-                            <span
-                              className={
-                                item.esAutomatizable === 'Sí'
-                                  ? 'text-emerald-700'
-                                  : 'text-slate-500'
-                              }
-                            >
-                              {item.esAutomatizable}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-600">{item.herramienta}</td>
-                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
-                            {formatThousands(item.porcentajeAutomatizado, 1)}%
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
-                            {formatHours(item.horasMensualesActividadTotal)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-blue-700 font-semibold">
-                            {formatHours(item.horasMensualesAutomatizadasTotal)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-amber-800">
-                            {formatHours(item.horasManualesTotal)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                              {item.teamLeader}
+                            </td>
+                            <td className="py-2.5 px-3 font-semibold text-slate-900">
+                              {item.gerencia}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600">{item.areaSubArea}</td>
+                            <td className="py-2.5 px-3 text-slate-600">{item.tipoProceso}</td>
+                            <td className="py-2.5 px-3 text-slate-700 font-medium">
+                              {item.procesoMacro}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-900 font-semibold">
+                              {item.actividadProceso}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600">{item.frecuencia}</td>
+                            <td className="py-2.5 px-3 text-slate-600">{item.puesto}</td>
+                            <td className="py-2.5 px-3 text-slate-700">
+                              {item.responsableFuncional}
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-semibold">
+                              <span
+                                className={
+                                  item.digitalizado === 'Sí' ? 'text-blue-700' : 'text-slate-500'
+                                }
+                              >
+                                {item.digitalizado}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-semibold">
+                              <span
+                                className={
+                                  item.esAutomatizable === 'Sí'
+                                    ? 'text-emerald-700'
+                                    : 'text-slate-500'
+                                }
+                              >
+                                {item.esAutomatizable}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600">{item.herramienta}</td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                              {formatThousands(item.porcentajeAutomatizado, 1)}%
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
+                              {formatHours(item.horasMensualesActividadTotal)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-blue-700 font-semibold">
+                              {formatHours(item.horasMensualesAutomatizadasTotal)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-amber-800">
+                              {formatHours(item.horasManualesTotal)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          )}
         </>
       )}
     </div>

@@ -14,6 +14,11 @@ export const OAUTH_SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets.readonly',
 ].join(' ');
 
+export const OAUTH_WRITE_SCOPE = [
+  'https://www.googleapis.com/auth/spreadsheets',
+  'https://www.googleapis.com/auth/drive.readonly',
+].join(' ');
+
 export interface SheetMetadata {
   sheetId: number;
   title: string;
@@ -69,7 +74,8 @@ declare global {
  */
 export function requestGoogleAccessToken(
   onSuccess: (token: string) => void,
-  onError: (error: string) => void
+  onError: (error: string) => void,
+  customScope?: string
 ): void {
   if (!window.google?.accounts?.oauth2) {
     onError(
@@ -81,7 +87,7 @@ export function requestGoogleAccessToken(
   try {
     const tokenClient = window.google.accounts.oauth2.initTokenClient({
       client_id: GOOGLE_CLIENT_ID,
-      scope: OAUTH_SCOPES,
+      scope: customScope || OAUTH_SCOPES,
       callback: (response) => {
         if (response.error) {
           onError(`Error al autorizar con Google: ${response.error_description || response.error}`);
@@ -411,6 +417,32 @@ export function parseCsvText(csvText: string): string[][] {
   return lines.filter((l) => l.trim()).map((l) => l.split(',').map((c) => c.trim().replace(/^"|"$/g, '')));
 }
 
+function sheetTo2dRowsPreservingLayout(worksheet: XLSX.WorkSheet): { rows: any[][]; rowOffset: number } {
+  const merges = worksheet['!merges'] || [];
+  for (const merge of merges) {
+    const topLeftAddr = XLSX.utils.encode_cell(merge.s);
+    const topLeftCell = worksheet[topLeftAddr];
+    if (!topLeftCell) continue;
+    for (let r = merge.s.r; r <= merge.e.r; r++) {
+      for (let c = merge.s.c; c <= merge.e.c; c++) {
+        if (r === merge.s.r && c === merge.s.c) continue;
+        const addr = XLSX.utils.encode_cell({ r, c });
+        if (!worksheet[addr] || worksheet[addr].v === undefined || worksheet[addr].v === '') {
+          worksheet[addr] = { ...topLeftCell };
+        }
+      }
+    }
+  }
+  const ref = worksheet['!ref'] ? XLSX.utils.decode_range(worksheet['!ref']) : null;
+  const rowOffset = ref ? ref.s.r : 0;
+  const rows = XLSX.utils.sheet_to_json(worksheet, {
+    header: 1,
+    raw: false,
+    defval: '',
+  }) as any[][];
+  return { rows, rowOffset };
+}
+
 /**
  * Parses rows from the "PLAN DE TRABAJO 2027 EF" sheet preserving exact columns:
  * RESPONSABLE DALI | GERENCIA | ÁREA / SUBÁREA | TIPO DE PROCESO | PROCESO MACRO |
@@ -418,7 +450,7 @@ export function parseCsvText(csvText: string): string[][] {
  * ¿DIGITALIZADO? | ¿ES AUTOMATIZABLE? | HERRAMIENTA | % AUTOMATIZADO |
  * Horas Mensuales Actividad (Total) | Horas Mensuales Automatizadas (Total) | Horas manuales (Total)
  */
-export function parsePlan2027EfRows(rows: any[][]): Plan2027EfRecord[] {
+export function parsePlan2027EfRows(rows: any[][], rowOffset: number = 0): Plan2027EfRecord[] {
   if (!rows || rows.length < 2) return [];
 
   let headerRowIndex = 0;
@@ -430,7 +462,9 @@ export function parsePlan2027EfRows(rows: any[][]): Plan2027EfRecord[] {
     const rowJoined = row.map((c) => cleanString(String(c || ''))).join(' | ');
 
     let score = 0;
+    if (rowJoined.includes('JEFE ENCARGADO') || rowJoined.includes('JEFE')) score += 4;
     if (rowJoined.includes('RESPONSABLE DALI') || rowJoined.includes('DALI')) score += 4;
+    if (rowJoined.includes('FECHA INICIO') || rowJoined.includes('FECHA FIN')) score += 2;
     if (rowJoined.includes('GERENCIA')) score += 4;
     if (rowJoined.includes('AREA') || rowJoined.includes('SUBAREA')) score += 3;
     if (rowJoined.includes('PROCESO MACRO') || rowJoined.includes('MACRO')) score += 3;
@@ -450,15 +484,33 @@ export function parsePlan2027EfRows(rows: any[][]): Plan2027EfRecord[] {
   const headerRow = rows[headerRowIndex] || [];
   const headers = headerRow.map((h: any) => String(h || '').trim());
 
+  const idxGerencia = findColIndex(
+    headers,
+    ['GERENCIA', 'DIRECCION', 'UNIDAD'],
+    ['GERENCIA']
+  );
   const idxRespDali = findColIndex(
     headers,
     ['RESPONSABLE DALI', 'REPONSABLE DALI', 'LIDER DALI', 'ENCARGADO DALI'],
     ['DALI']
   );
-  const idxGerencia = findColIndex(
+  let idxJefeEncargado = findColIndex(
     headers,
-    ['GERENCIA', 'DIRECCION', 'UNIDAD'],
-    ['GERENCIA']
+    ['JEFE ENCARGADO', 'JEFE DE EQUIPO', 'JEFE', 'LIDER DE EQUIPO'],
+    ['JEFE ENCARGADO', 'JEFE']
+  );
+  if (idxJefeEncargado === -1 && idxGerencia !== 0 && idxRespDali !== 0) {
+    idxJefeEncargado = 0;
+  }
+  const idxFechaInicio = findColIndex(
+    headers,
+    ['FECHA INICIO PLAN', 'FECHA INICIO', 'INICIO PLAN'],
+    ['FECHA INICIO']
+  );
+  const idxFechaFin = findColIndex(
+    headers,
+    ['FECHA FIN PLAN', 'FECHA FIN', 'FIN PLAN'],
+    ['FECHA FIN']
   );
   const idxArea = findColIndex(
     headers,
@@ -532,10 +584,14 @@ export function parsePlan2027EfRows(rows: any[][]): Plan2027EfRecord[] {
   );
 
   const records: Plan2027EfRecord[] = [];
+  let lastJefeEncargado = '';
+  let lastGerencia = '';
 
   for (let i = headerRowIndex + 1; i < rows.length; i++) {
     const row = rows[i];
     if (!row || row.length === 0 || !row.some((c) => c !== undefined && String(c).trim() !== '')) {
+      lastJefeEncargado = '';
+      lastGerencia = '';
       continue;
     }
 
@@ -548,22 +604,45 @@ export function parsePlan2027EfRows(rows: any[][]): Plan2027EfRecord[] {
     };
 
     const actName = getVal(idxAct);
-    const gerenciaVal = getVal(idxGerencia);
+    let gerenciaVal = getVal(idxGerencia);
     const macroVal = getVal(idxMacro);
+    let jefeVal = getVal(idxJefeEncargado);
+    const respDaliVal = getVal(idxRespDali).replace(/\s+/g, ' ').trim();
 
-    // Skip summary / total rows
+    // Skip summary / total / repeated header rows
     const upperAct = cleanString(actName);
     const upperGer = cleanString(gerenciaVal);
+    const upperJefe = cleanString(jefeVal);
     if (
       upperAct === 'TOTAL' ||
       upperAct === 'TOTAL GENERAL' ||
       upperGer === 'TOTAL' ||
-      upperGer === 'TOTAL GENERAL'
+      upperGer === 'TOTAL GENERAL' ||
+      upperAct === 'ACTIVIDAD / PROCESO' ||
+      upperAct === 'ACTIVIDAD/PROCESO' ||
+      upperGer === 'GERENCIA' ||
+      upperJefe === 'JEFE ENCARGADO'
     ) {
       continue;
     }
     if (!actName && !gerenciaVal && !macroVal) {
       continue;
+    }
+
+    // Forward-fill vertically merged Jefe encargado / Gerencia within contiguous non-empty blocks
+    jefeVal = jefeVal.replace(/\s+/g, ' ').trim();
+    gerenciaVal = gerenciaVal.replace(/\s+/g, ' ').trim();
+
+    if (jefeVal) {
+      lastJefeEncargado = jefeVal;
+    } else if (lastJefeEncargado) {
+      jefeVal = lastJefeEncargado;
+    }
+
+    if (gerenciaVal) {
+      lastGerencia = gerenciaVal;
+    } else if (lastGerencia) {
+      gerenciaVal = lastGerencia;
     }
 
     const digitRaw = cleanString(getVal(idxDigit, 'NO'));
@@ -576,17 +655,22 @@ export function parsePlan2027EfRows(rows: any[][]): Plan2027EfRecord[] {
     const hrsAuto = normalizeNumber(getVal(idxHrsAuto, '0'));
     const hrsMan = normalizeNumber(getVal(idxHrsMan, '0'));
     const pctAuto = normalizePercent(getVal(idxPctAuto, '0'));
+    const sourceRowNumber = rowOffset + i + 1;
+    const isSectionEp = sourceRowNumber <= 122;
 
     records.push({
-      id: `ef2027-${i}`,
-      responsableDali: getVal(idxRespDali, 'Sin asignar').replace(/\s+/g, ' ').trim(),
+      id: `ef2027-${rowOffset + i}`,
+      jefeEncargado: (jefeVal || 'Sin asignar').replace(/\s+/g, ' ').trim(),
+      responsableDali: (respDaliVal || 'Sin asignar').replace(/\s+/g, ' ').trim(),
+      fechaInicioPlan: getVal(idxFechaInicio, '').replace(/\s+/g, ' ').trim(),
+      fechaFinPlan: getVal(idxFechaFin, '').replace(/\s+/g, ' ').trim(),
       gerencia: gerenciaVal || 'Sin Gerencia',
-      areaSubArea: getVal(idxArea, gerenciaVal || 'General'),
-      tipoProceso: getVal(idxTipo, 'OPERATIVO'),
-      procesoMacro: macroVal || 'General',
-      actividadProceso: actName || macroVal || `Proceso ${i}`,
-      frecuencia: getVal(idxFrec, 'Mensual'),
-      puesto: getVal(idxPuesto, 'Especialista'),
+      areaSubArea: getVal(idxArea, gerenciaVal || 'General').replace(/\s+/g, ' ').trim(),
+      tipoProceso: getVal(idxTipo, 'OPERATIVO').replace(/\s+/g, ' ').trim(),
+      procesoMacro: (macroVal || 'General').replace(/\s+/g, ' ').trim(),
+      actividadProceso: (actName || macroVal || `Proceso ${sourceRowNumber}`).replace(/\s+/g, ' ').trim(),
+      frecuencia: getVal(idxFrec, 'Mensual').replace(/\s+/g, ' ').trim(),
+      puesto: getVal(idxPuesto, 'Especialista').replace(/\s+/g, ' ').trim(),
       responsableFuncional: getVal(idxRespFunc, 'Sin Asignar').replace(/\s+/g, ' ').trim(),
       digitalizado: digitVal,
       esAutomatizable: autoVal,
@@ -595,6 +679,8 @@ export function parsePlan2027EfRows(rows: any[][]): Plan2027EfRecord[] {
       horasMensualesActividadTotal: hrsAct,
       horasMensualesAutomatizadasTotal: hrsAuto,
       horasManualesTotal: hrsMan,
+      sourceRowNumber,
+      isSectionEp,
     });
   }
 
@@ -609,12 +695,8 @@ export function parsePlan2027EfExcelBuffer(buffer: ArrayBuffer): Plan2027EfRecor
   const targetSheetName =
     workbook.SheetNames.find((name) => isPlan2027EfSheetName(name)) || workbook.SheetNames[0];
   if (!targetSheetName || !workbook.Sheets[targetSheetName]) return [];
-  const rows = XLSX.utils.sheet_to_json(workbook.Sheets[targetSheetName], {
-    header: 1,
-    raw: false,
-    defval: '',
-  }) as any[][];
-  return parsePlan2027EfRows(rows);
+  const { rows, rowOffset } = sheetTo2dRowsPreservingLayout(workbook.Sheets[targetSheetName]);
+  return parsePlan2027EfRows(rows, rowOffset);
 }
 
 /**
@@ -649,8 +731,8 @@ export async function tryDriveApiExportXlsx(accessToken: string, fileId: string)
       if (isPlan2027EfSheetName(sheetName)) {
         const efSheet = workbook.Sheets[sheetName];
         if (efSheet) {
-          const efRows = XLSX.utils.sheet_to_json(efSheet, { header: 1, raw: false, defval: '' }) as any[][];
-          plan2027EfRecords = parsePlan2027EfRows(efRows);
+          const { rows: efRows, rowOffset } = sheetTo2dRowsPreservingLayout(efSheet);
+          plan2027EfRecords = parsePlan2027EfRows(efRows, rowOffset);
         }
         continue;
       }
@@ -811,7 +893,7 @@ export async function fetchSpreadsheetData(
     (async () => {
       if (!efSheetMeta) return;
       try {
-        const safeSheetName = `'${efSheetMeta.title.replace(/'/g, "''")}'`;
+        const safeSheetName = `'${efSheetMeta.title.replace(/'/g, "''")}'!A1:Z`;
         const encodedRange = encodeURIComponent(safeSheetName);
         const valRes = await fetch(
           `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}/values/${encodedRange}`,
@@ -870,7 +952,7 @@ export async function fetchPlan2027EfData(
 
     const efSheet = rawSheets.find((s) => isPlan2027EfSheetName(s.title));
     if (efSheet) {
-      const safeSheetName = `'${efSheet.title.replace(/'/g, "''")}'`;
+      const safeSheetName = `'${efSheet.title.replace(/'/g, "''")}'!A1:Z`;
       const encodedRange = encodeURIComponent(safeSheetName);
       const valRes = await fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}/values/${encodedRange}`,
@@ -906,3 +988,133 @@ export async function fetchPlan2027EfData(
     'No se encontró la pestaña "PLAN DE TRABAJO 2027 EF" o no contiene filas válidas en el Google Sheet.'
   );
 }
+
+export function colIndexToA1Letter(index: number): string {
+  let n = index;
+  let col = '';
+  while (n >= 0) {
+    col = String.fromCharCode((n % 26) + 65) + col;
+    n = Math.floor(n / 26) - 1;
+  }
+  return col || 'A';
+}
+
+export interface ExternalSheetRawData {
+  spreadsheetId: string;
+  sheetTitles: string[];
+  activeSheetTitle: string;
+  rows: any[][];
+  rowOffset: number;
+}
+
+/**
+ * Fetches raw 2D rows (preserving exact row 1 alignment) from any Google Sheet URL/ID
+ * so a separate sheet (e.g. Equipo de Diego) can be matched & updated accurately.
+ */
+export async function fetchRawExternalSheetTab(
+  accessToken: string,
+  spreadsheetUrlOrId: string,
+  preferredSheetTitle?: string
+): Promise<ExternalSheetRawData> {
+  const cleanId = extractSpreadsheetId(spreadsheetUrlOrId);
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}?fields=sheets.properties`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  if (!metaRes.ok) {
+    const errText = await metaRes.text();
+    throw new Error(`No se pudo abrir el Google Sheet (${metaRes.status}): ${errText}`);
+  }
+
+  const metaData = await metaRes.json();
+  const visibleSheets: SheetMetadata[] = (metaData.sheets || [])
+    .map((s: any) => ({
+      sheetId: s.properties?.sheetId,
+      title: s.properties?.title || 'Hoja 1',
+      hidden: Boolean(s.properties?.hidden),
+    }))
+    .filter((s: SheetMetadata) => !s.hidden);
+
+  if (visibleSheets.length === 0) {
+    throw new Error('El Google Sheet no contiene pestañas visibles.');
+  }
+
+  const sheetTitles = visibleSheets.map((s) => s.title);
+  let activeSheet = visibleSheets[0];
+  if (preferredSheetTitle && sheetTitles.includes(preferredSheetTitle)) {
+    activeSheet = visibleSheets.find((s) => s.title === preferredSheetTitle)!;
+  } else {
+    const matched = visibleSheets.find((s) => {
+      const u = cleanString(s.title);
+      return u.includes('DIEGO') || u.includes('PLAN DE TRABAJO') || u.includes('PLAN 2027');
+    });
+    if (matched) activeSheet = matched;
+  }
+
+  const safeRange = `'${activeSheet.title.replace(/'/g, "''")}'!A1:Z`;
+  const valRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}/values/${encodeURIComponent(safeRange)}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  if (!valRes.ok) {
+    const errText = await valRes.text();
+    throw new Error(`Error leyendo la pestaña "${activeSheet.title}" (${valRes.status}): ${errText}`);
+  }
+
+  const valData = await valRes.json();
+  return {
+    spreadsheetId: cleanId,
+    sheetTitles,
+    activeSheetTitle: activeSheet.title,
+    rows: valData.values || [],
+    rowOffset: 0,
+  };
+}
+
+/**
+ * Batch-updates specific ranges in a Google Sheet using Sheets API v4 values:batchUpdate.
+ */
+export async function writeCellsBatchToGoogleSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  updates: { rangeA1: string; values: any[][] }[]
+): Promise<{ totalUpdatedCells: number }> {
+  const cleanId = extractSpreadsheetId(spreadsheetId);
+  const safePrefix = `'${sheetTitle.replace(/'/g, "''")}'!`;
+
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}/values:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: updates.map((u) => ({
+          range: `${safePrefix}${u.rangeA1}`,
+          values: u.values,
+        })),
+      }),
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(
+      `No se pudo escribir en el Google Sheet (${res.status}). Verifica que tengas permiso de edición en ese archivo: ${errText}`
+    );
+  }
+
+  const data = await res.json();
+  return { totalUpdatedCells: Number(data.totalUpdatedCells || 0) };
+}
+
